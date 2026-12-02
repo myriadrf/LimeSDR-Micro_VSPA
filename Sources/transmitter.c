@@ -603,8 +603,8 @@ void transmitter_init(void) {
     tx_tdd.pa_off_comparator_out = ePhyTimerComparatorOut0;
 
     // don't change RF switch until configured which values should be used
-    tx_tdd.rf_sw_on_comparator_out = ePhyTimerComparatorNoChange;
-    tx_tdd.rf_sw_off_comparator_out = ePhyTimerComparatorNoChange;
+    tx_tdd.rf_sw_on_comparator_out = ePhyTimerComparatorOut1;
+    tx_tdd.rf_sw_off_comparator_out = ePhyTimerComparatorOut0;
 
     for (uint16_t pipe = 0; pipe < TX_PIPE_COUNT; ++pipe) {
         vspa_dma_hif_t *const dma_hif = &tx_hdma[pipe];
@@ -742,6 +742,8 @@ int tx_tone_enable(uint16_t pipe, bool enable) {
         tx_lane_abort(pipe);
     }
     timer_trig_immediate_async(tx_dac[pipe].afe.config->phytimer_id, enable ? ePhyTimerComparatorOut1 : ePhyTimerComparatorOut0);
+    timer_trig_immediate_async(PHY_TIMER_COMP_RFCTL_4,
+                               enable ? ePhyTimerComparatorOut1 : ePhyTimerComparatorOut0); // LMS7002M TX_EN pin
     return 0;
 }
 
