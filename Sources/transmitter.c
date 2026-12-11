@@ -541,17 +541,25 @@ static void tx_drop_ddr(uint16_t pipe) {
     ddr_pipeline_t *const ddr = &tx->ddr;
     tx_stats.dfe_drop += ddr_tx_buffers_in_use(ddr);
 
-    if (ddr->count_dmac_enque - ddr->count_dmac_complete > 0) {
-        dmac_abort(1 << ddr->dma_channel);
+    const uint32_t dma_mask = 1 << ddr->dma_channel;
+    // DDR reads that were enqueued and haven't completed, at most a ring's worth
+    const uint32_t in_flight = ddr->count_dmac_enque - ddr->count_dmac_complete;
+    if (in_flight != 0 && in_flight <= tx->ring_len) {
+        dmac_abort(dma_mask);
         uint32_t in_flight_flags = 0;
         uint8_t slot = tx->cpl_slot;
-        for (uint32_t i = ddr->count_dmac_complete; i != ddr->count_dmac_enque; ++i, slot = tx_ddr_next_slot(tx, slot))
+        for (uint32_t i = 0; i < in_flight; ++i, slot = tx_ddr_next_slot(tx, slot))
             in_flight_flags |= tx->meta[slot].flags;
         if (in_flight_flags & IQSTREAM_DMA_TCD_END) {
             ++tx_hdma[pipe].tcd_table.done;
             vspa_to_host_signal(tx_hdma[pipe].vth_tcd_done_flag_mask);
         }
     }
+    // The aborted reads, or one that completed just before the abort, still set the channel's complete flag. Counted by
+    // tx_ddr_complete() after the counters below are reset, it would put count_dmac_complete ahead of count_dmac_enque.
+    // Wait for the channel to stop, then clear its flags.
+    WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
+    dma_clear_all_bits(dma_mask);
 
     // tx_stats.dfe_compl = 0;
     // tx_stats.dfe_enq = 0;
@@ -572,6 +580,9 @@ void tx_ddr_complete(uint16_t pipe) {
     TRACE_DMA_END(ddr->dma_channel, ddr->count_dmac_complete & 1);
     dmac_clear_complete(1 << ddr->dma_channel);
     dmac_clear_event(1 << ddr->dma_channel);
+    // a completion with no read in flight is stale (from before an abort), it must not advance the counters
+    if (ddr->count_dmac_complete == ddr->count_dmac_enque)
+        return;
 
     tx_meta_t *const ddr_meta = tx_ddr_next_completed_meta(tx);
     ++ddr->count_dmac_complete;
