@@ -32,9 +32,9 @@ typedef struct RxDDR_lane {
     rx_work_path_t work_path;
     bool in_gap; // half duplex: the last ADC buffer overlapped a Tx window and was dropped
     bool gap_flag_pending; // half duplex: the next TCD to get samples follows a gap, flag it IQSTREAM_HALF_DUPLEX_GAP
-    // The end of the TCD being filled is marked on a DDR write in flight (its last one, or it was ended early by a
-    // discontinuity): it is completed when that write completes, before the next TCD is loaded.
-    bool finish_pending;
+    // TCDs that get no more samples, whose output blocks wait for their last DDR write to be published to the host
+    // (rx_output_publish()). The TCD being filled has the output block after them.
+    uint16_t outputs_closed;
 } rx_pipeline_t;
 
 typedef struct ADC_lane {

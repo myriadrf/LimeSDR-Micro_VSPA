@@ -98,25 +98,34 @@ static inline uint64_t phyticks_to_ts(uint64_t phyticks, uint16_t oversample_exp
 
 static inline void rx_wip_tcd_load(uint16_t pipe) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
+    dma_tcd_fifo_t *const outputs = &rx_output_blocks[pipe];
     rx_wip_tcd[pipe] = *tcd_fifo_front(&rx_hdma[pipe].tcd_table);
-    rx->wip_tcd_output = tcd_fifo_back(&rx_output_blocks[pipe]);
+    rx->wip_tcd_output = &outputs->items[(outputs->tail + rx->outputs_closed) & TCD_FIFO_SIZE_MASK];
     dma_tcd_reset(rx->wip_tcd_output);
 }
 
-// Completes TCD that is currently being filled. Status is published to host once the last
-// data transfer into the TCD buffer completes.
-static void rx_wip_tcd_finish(uint16_t pipe, uint32_t extra_flags) {
+// The TCD being filled gets no more samples: its host buffer is recirculated to the back of the host's FIFO (host
+// buffers are reused continuously) and the next one is loaded right away. Its output block is published once its last
+// DDR write completes (rx_output_publish()), the host must not read the buffer before. Nothing waits for the write:
+// at high sample rates the DDR write channel is hardly ever idle, and an ADC buffer lasts only a few us.
+static void rx_wip_tcd_close(uint16_t pipe, uint32_t extra_flags) {
     // timestamp and size are filled in while the data transfers are enqueued
     rx_pipe[pipe].wip_tcd_output->flags |= extra_flags;
-    tcd_fifo_push(&rx_output_blocks[pipe]); // mark output as ready
+    ++rx_pipe[pipe].outputs_closed;
 
-    // recirculate TCD to the back of the queue, host buffers are reused continuously
     *(tcd_fifo_back(&rx_hdma[pipe].tcd_table)) = *tcd_fifo_front(&rx_hdma[pipe].tcd_table);
     tcd_fifo_pop(&rx_hdma[pipe].tcd_table);
     tcd_fifo_push(&rx_hdma[pipe].tcd_table);
     rx_wip_tcd_load(pipe);
+}
 
-    // Mark input TCD as completed
+// Publishes the oldest closed TCD's output block: its samples are all in the host buffer. DDR writes complete in order,
+// so closed TCDs complete in order too.
+static void rx_output_publish(uint16_t pipe) {
+    if (rx_pipe[pipe].outputs_closed == 0)
+        return; // should not happen
+    --rx_pipe[pipe].outputs_closed;
+    tcd_fifo_push(&rx_output_blocks[pipe]);
     ++rx_hdma[pipe].tcd_table.done;
     ++proxy.rx_dma_done;
     proxy_dirty = true;
@@ -124,22 +133,23 @@ static void rx_wip_tcd_finish(uint16_t pipe, uint32_t extra_flags) {
 }
 
 // Samples following the ones already written are lost. TCD buffer must contain only contiguous samples,
-// so partially filled TCD is completed early. The host is told only once the samples are in its buffer: if the TCD's
-// last DDR write is still in flight, it is completed when that write completes (rx_ddr_dma_complete()).
-static void rx_wip_tcd_discontinuity(uint16_t pipe, uint32_t flags) {
+// so partially filled TCD is completed early: published when its last DDR write completes, or right away if it has
+// none in flight.
+// Not inlined into its four callers: it is off the per-buffer path, and PRAM is short.
+static __noinline void rx_wip_tcd_discontinuity(uint16_t pipe, uint32_t flags) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
-    // nothing written into it yet, or its end is already marked on its last DDR write
+    // nothing written into it yet
     if (!tcd_is_valid(&rx_wip_tcd[pipe]) || rx->wip_tcd_output->size == 0)
         return;
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     if (ddr_xfer_in_flight(ddr) == 0) {
-        rx_wip_tcd_finish(pipe, flags);
+        rx_wip_tcd_close(pipe, flags);
+        rx_output_publish(pipe);
         return;
     }
-    meta_t *const last_meta = &ddr->meta[(ddr->count_dmac_enque - 1) & 0x1];
-    last_meta->flags |= IQSTREAM_DMA_TCD_END | flags;
-    rx_wip_tcd[pipe].size = 0; // no more samples go into this TCD
-    rx->finish_pending = true;
+    // the last write in flight is this TCD's: the earlier TCDs' writes completed before its first one was enqueued
+    ddr->meta[(ddr->count_dmac_enque - 1) & 0x1].flags |= IQSTREAM_DMA_TCD_END;
+    rx_wip_tcd_close(pipe, flags);
 }
 
 static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
@@ -154,7 +164,7 @@ static inline void rx_ddr_pipe_reset(uint16_t pipe, cfixed16_t *buffer) {
 
     rx_wip_tcd[pipe].size = 0;
     rx_wip_tcd[pipe].flags = 0;
-    rx_pipe[pipe].finish_pending = false;
+    rx_pipe[pipe].outputs_closed = 0;
     rx_pipe[pipe].in_gap = false;
     rx_pipe[pipe].gap_flag_pending = false;
 
@@ -221,20 +231,6 @@ static inline void initial_adc_enq(afe_pipeline_t *afe) {
     ++afe->count_dmac_enque;
 }
 
-// Completes the TCD whose end is marked on a DDR write in flight (at its end, or ended early by
-// rx_wip_tcd_discontinuity()) once its DDR writes are done. Waits for the channel to go idle rather than for its
-// complete flag: writes that complete together set the flag only once, it may already have been consumed.
-static void rx_finish_pending(uint16_t pipe) {
-    ddr_pipeline_t *const ddr = &rx_ddr[pipe];
-    WAIT_FOR(!dmac_is_running(1 << ddr->dma_channel), VSPA_DEFAULT_TIMEOUT);
-    rx_ddr_dma_complete(pipe); // all its writes are complete
-    if (rx_pipe[pipe].finish_pending) {
-        // its end mark was consumed without completing it, should not happen
-        rx_pipe[pipe].finish_pending = false;
-        rx_wip_tcd_finish(pipe, IQSTREAM_TRUNCATED);
-    }
-}
-
 // @param timestamp of the first sample in the buffer
 static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uint64_t timestamp) {
     TRACE_START_DURATION(t1);
@@ -249,12 +245,6 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
         rx_wip_tcd_discontinuity(pipe, IQSTREAM_TRUNCATED);
         return;
     }
-
-    // A TCD whose end is marked on a DDR write in flight must be completed before the next one is loaded: it is still
-    // the front of the host's FIFO, loading would restart it and its output block. The write is short and normally
-    // completed before the next ADC buffer, a PCIe latency spike can delay it.
-    if (rx->finish_pending)
-        rx_finish_pending(pipe);
 
     if (!tcd_is_valid(&rx_wip_tcd[pipe])) {
         if (tcd_fifo_isempty(&rx_hdma[pipe].tcd_table)) {
@@ -300,7 +290,7 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
 
     if (tcd->size == 0) {
         ddr_meta->flags |= IQSTREAM_DMA_TCD_END;
-        rx->finish_pending = true;
+        rx_wip_tcd_close(pipe, 0);
     }
 
     TRACE_DURATION(T_DDR_WR_ENQ, DEFAULT_THREAD_ID, t1);
@@ -313,6 +303,7 @@ static void rx_resync(uint16_t pipe) {
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
     const axiq_config_t *const axiq = afe->config;
+
     decimation_pipeline_t *const dec = &dec_pipe[pipe];
 
     // partially accumulated DDR block is dropped, filter history is not contiguous with restarted samples
@@ -322,13 +313,18 @@ static void rx_resync(uint16_t pipe) {
     // keep restarted samples on the decimated samples grid, which is offset by the decimation delay
     const uint32_t align_mask = (1 << rx_pipe_exponent(pipe)) - 1;
     const uint32_t start_delay = rx_pipe[pipe].start_delay;
-    // ADC sample time of the restart, if no samples would have been lost
-    const uint32_t expected_phytime = stream_origin_phyticks + (uint32_t)adc->phyticks;
+    // ADC sample time of the restart, if no samples would have been lost. Kept aside: resetting the pipe below zeroes it.
+    const uint64_t phyticks = adc->phyticks;
+    const uint32_t expected_phytime = stream_origin_phyticks + (uint32_t)phyticks;
 
     uint32_t start_phytime;
     uint32_t lead = RX_RESYNC_LEAD_TICKS;
     for (uint16_t attempt = 0;; ++attempt, lead <<= 1) {
         rx_adc_pipe_reset(adc);
+        // The reset ends with rx_allowed going low, by a phytimer DMA write that may still be pending. Enabling the FIFO
+        // before it lands left the AXIQ delivering at once without samples: every buffer completed early, overran, and
+        // the resync repeated for ever (Rx never recovered from an overrun at high sample rates).
+        timer_wait_done();
         initial_adc_enq(afe);
 
         if (attempt == RX_RESYNC_MAX_ATTEMPTS) {
@@ -349,7 +345,7 @@ static void rx_resync(uint16_t pipe) {
             break;
     }
 
-    adc->phyticks += (int32_t)(start_phytime - expected_phytime);
+    adc->phyticks = phyticks + (int32_t)(start_phytime - expected_phytime);
     adc->sampling = true;
     ++rx_stats[pipe].afe_drop;
     TRACE_DURATION(T_ADC_AXIQ_RST, DEFAULT_THREAD_ID, t1);
@@ -358,8 +354,9 @@ static void rx_resync(uint16_t pipe) {
 static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_time) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
-    decimation_pipeline_t *const dec = &dec_pipe[pipe];
     cfixed16_t *const dest = ddr_next_enq_buffer(ddr);
+
+    decimation_pipeline_t *const dec = &dec_pipe[pipe];
 
     // read once, the host may write the config at any time
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
@@ -491,10 +488,9 @@ void rx_pipe_process(uint16_t pipe) {
 }
 
 // Writes that complete together set the channel's complete flag only once. Counting one write per flag would leave
-// count_dmac_complete behind for good: every TCD end mark would then be seen one write late, after the next write
-// had already reloaded the same, not yet recirculated, TCD (the host would get blocks of a single write). So the flag
-// is cleared first, then every write in flight is counted complete unless the channel is still running, in which case
-// the last one is not. A write that completes after the clear sets the flag again.
+// count_dmac_complete behind for good: every TCD end mark would then be seen one write late. So the flag is cleared
+// first, then every write in flight is counted complete unless the channel is still running, in which case the last
+// one is not. A write that completes after the clear sets the flag again.
 void rx_ddr_dma_complete(uint16_t pipe) {
     TRACE_START_DURATION(t1);
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
@@ -512,10 +508,8 @@ void rx_ddr_dma_complete(uint16_t pipe) {
         ++ddr->count_dmac_complete;
         ++rx_stats[pipe].dfe_compl;
 
-        if (meta->flags & IQSTREAM_DMA_TCD_END) {
-            rx_pipe[pipe].finish_pending = false;
-            rx_wip_tcd_finish(pipe, meta->flags & IQSTREAM_TRUNCATED);
-        }
+        if (meta->flags & IQSTREAM_DMA_TCD_END)
+            rx_output_publish(pipe);
     }
 
     TRACE_DURATION(T_DDR_WR_COMPLETE, DEFAULT_THREAD_ID, t1);
@@ -593,8 +587,7 @@ int rx_dft_start(e_rx_channel channel, int32_t fcw) {
 void host_submitted_rx_tcd(uint16_t pipe) {
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
 
-    // not while the front TCD's end is in flight, it is completed and recirculated first (rx_finish_pending())
-    if (!tcd_is_valid(&rx_wip_tcd[pipe]) && !rx_pipe[pipe].finish_pending && !tcd_fifo_isempty(&rx_hdma[pipe].tcd_table))
+    if (!tcd_is_valid(&rx_wip_tcd[pipe]) && !tcd_fifo_isempty(&rx_hdma[pipe].tcd_table))
         rx_wip_tcd_load(pipe);
 
     if (afe_buffers_in_flight(afe) >= MAX_DMA_ENQ)
