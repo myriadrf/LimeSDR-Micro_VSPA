@@ -20,6 +20,7 @@ const fw_config_t fw_info = {
     .tx_pipe_count = TX_PIPE_COUNT,
     .max_decimation_exponent = MAX_DECIMATION_EXPONENT,
     .max_interpolation_exponent = MAX_INTERPOLATION_EXPONENT,
+    .channel_delay = 1,
     .rx_channel_count = RX_CHANNEL_COUNT,
     .tx_channel_count = TX_CHANNEL_COUNT,
 };

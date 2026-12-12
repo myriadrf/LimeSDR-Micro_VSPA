@@ -108,13 +108,11 @@ static uint32_t stream_start_values[9] = { PHY_TIMER_COMPARATOR_DISABLE | PHY_TI
                                            0,
                                            0 };
 
-void stream_trig_schedule_async(uint32_t timestamp) {
+void stream_trig_schedule_async(uint32_t origin, const uint32_t rx_delay[STREAM_RX_ALLOWED_COUNT]) {
     timer_wait_done();
     // only do Rx triggers, Tx will be scheduled by host
-    stream_start_values[5] = timestamp;
-    stream_start_values[6] = timestamp;
-    stream_start_values[7] = timestamp;
-    stream_start_values[8] = timestamp;
+    for (uint16_t i = 0; i < STREAM_RX_ALLOWED_COUNT; ++i)
+        stream_start_values[5 + i] = origin + rx_delay[i];
 
     dmac_enable(DMAC_DI32 | PHY_TMR_DMA_CHAN, 9, ADDR8(stream_start_addrs), ADDR8(stream_start_values));
 }

@@ -124,13 +124,17 @@ static inline __attribute__((noreturn)) void SwReset(void) __noreturn {
 uint32_t stream_origin_phyticks = 0;
 
 static inline void stream_start_now(uint32_t phytime, bool specific_time) {
+    // Before the origin is taken: it is only 256 ticks ahead, and a comparator written after its value has passed never
+    // fires, so nothing may run between reading the phytime and scheduling the comparators.
+    uint32_t rx_delay[STREAM_RX_ALLOWED_COUNT];
+    rx_stream_start_delays(rx_delay);
     if (specific_time) {
         stream_origin_phyticks = phytime;
     } else {
         const uint32_t phytime_now = gpird(4); // Phytimer
         stream_origin_phyticks = phytime_now + 256;
     }
-    stream_trig_schedule_async(stream_origin_phyticks);
+    stream_trig_schedule_async(stream_origin_phyticks, rx_delay);
     rx_stream_started();
 }
 

@@ -139,7 +139,6 @@ static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
 static inline void rx_ddr_pipe_reset(uint16_t pipe, cfixed16_t *buffer) {
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     ddr_pipe_reset(ddr, buffer);
-    rx_pipe[pipe].buf_timestamp = 0;
 
     rx_wip_tcd[pipe].size = 0;
     rx_wip_tcd[pipe].flags = 0;
@@ -280,8 +279,9 @@ static void rx_resync(uint16_t pipe) {
     decimation_clear(&dec_pipe[pipe]);
     rx_wip_tcd_discontinuity(pipe);
 
-    // keep restarted samples on the decimated samples grid
+    // keep restarted samples on the decimated samples grid, which is offset by the decimation delay
     const uint32_t align_mask = (1 << rx_pipe_exponent(pipe)) - 1;
+    const uint32_t start_delay = rx_pipe[pipe].start_delay;
     // ADC sample time of the restart, if no samples would have been lost
     const uint32_t expected_phytime = stream_origin_phyticks + (uint32_t)adc->phyticks;
 
@@ -299,7 +299,8 @@ static void rx_resync(uint16_t pipe) {
             break;
         }
 
-        const uint32_t start_offset = ((phytime_now() + lead - stream_origin_phyticks) + align_mask) & ~align_mask;
+        const uint32_t start_offset =
+            (((phytime_now() + lead - stream_origin_phyticks - start_delay) + align_mask) & ~align_mask) + start_delay;
         start_phytime = stream_origin_phyticks + start_offset;
         timer_trig_schedule_async(axiq->phytimer_id, ePhyTimerComparatorOut1, start_phytime);
         timer_wait_done();
@@ -324,11 +325,6 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
     const uint16_t exponent = cfg->oversample_exponent;
 
-    if (dec->samples_produced == 0) {
-        const uint16_t clock_divider_disabled = cfg->clock_divider_disabled;
-        rx->buf_timestamp = phyticks_to_ts(buffer_time, exponent, clock_divider_disabled);
-    }
-
     cfixed16_t *buffer_to_scale;
     if (exponent) {
         // in place processing
@@ -343,7 +339,12 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
         rhf_rhf_rsp_vMultiSclr_asm(dest, buffer_to_scale, &downscalefactor[pipe], DDR_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES);
         if (dmac_is_complete(1 << ddr->dma_channel))
             rx_ddr_dma_complete(pipe);
-        rx_lane_try_ddr_enqueue(pipe, dest, rx->buf_timestamp);
+        // The output buffer ends with the response to this ADC buffer's last samples. Timed from its end, as with two
+        // decimation cascades the buffer's first output is produced several ADC buffers after its input arrived.
+        const uint16_t clock_divider_disabled = cfg->clock_divider_disabled;
+        const uint64_t end_phyticks = buffer_time + (ADC_XFER_SAMPLE_COUNT >> clock_divider_disabled) - rx->start_delay;
+        const uint64_t timestamp = phyticks_to_ts(end_phyticks, exponent, clock_divider_disabled) - DDR_XFER_SAMPLE_COUNT;
+        rx_lane_try_ddr_enqueue(pipe, dest, timestamp);
         decimate_output_consume(dec);
     }
 }
@@ -458,9 +459,19 @@ void rx_lane_prime(uint16_t pipe) {
     decimation_clear(&dec_pipe[pipe]);
 }
 
-// Stream start raises all Rx lanes rx_allowed at stream_origin_phyticks
+void rx_stream_start_delays(uint32_t rx_delay[]) {
+    for (uint16_t i = 0; i < STREAM_RX_ALLOWED_COUNT; ++i)
+        rx_delay[i] = 0;
+    for (uint16_t pipe = 0; pipe < RX_PIPE_COUNT; ++pipe) {
+        rx_pipe[pipe].start_delay = rx_pipe_cfg(pipe)->delay_phyticks;
+        rx_delay[rx_axiq_configs[pipe].phytimer_id - PHY_TIMER_COMP_CH1_RX_ALLOWED] = rx_pipe[pipe].start_delay;
+    }
+}
+
+// Stream start raises each Rx lane's rx_allowed at stream_origin_phyticks + its start_delay
 void rx_stream_started(void) {
     for (int pipe = 0; pipe < RX_PIPE_COUNT; ++pipe) {
+        rx_adc[pipe].phyticks = rx_pipe[pipe].start_delay;
         rx_adc[pipe].sampling = true;
         rx_pipe[pipe].work_path = RX_WORK_DDR;
     }
@@ -507,7 +518,7 @@ void host_submitted_rx_tcd(uint16_t pipe) {
         return; // skip, all adc buffers busy
 
     // If rx_allowed is already active, FIFO would start receiving samples at unknown time.
-    if (rx_adc[pipe].sampling && (int32_t)(phytime_now() - stream_origin_phyticks) >= 0)
+    if (rx_adc[pipe].sampling && (int32_t)(phytime_now() - (stream_origin_phyticks + rx_pipe[pipe].start_delay)) >= 0)
         rx_resync(pipe);
     else
         initial_adc_enq(afe);

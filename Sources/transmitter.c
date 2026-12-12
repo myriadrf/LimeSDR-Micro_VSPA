@@ -98,9 +98,11 @@ static inline tx_meta_t *tx_ddr_current_ready_meta(tx_ddr_pipeline_t *tx) { retu
 
 static inline bool is_tx_dma_allowed(void) { return (gpird(1, 1 << 16)); }
 
-// Converts user facing timestamp (samples count before interpolation) into DAC sample time (phytime ticks)
+// Converts user facing timestamp (samples count before interpolation) into the phytime (ticks since stream origin) at
+// which its sample is fed to the DAC path: earlier by the channel's delay_phyticks, the delay of the interpolation filters
+// and of the front end as the host computed it, so that it is on air at the timestamp's time.
 static inline uint32_t ts_to_phytime(uint32_t ts, const vspa_channel_config_t *cfg) {
-    return (ts << cfg->oversample_exponent) >> cfg->clock_divider_disabled;
+    return ((ts << cfg->oversample_exponent) >> cfg->clock_divider_disabled) - cfg->delay_phyticks;
 }
 
 static inline cfixed16_t *tx_ddr_next_enq_buffer(const tx_ddr_pipeline_t *tx) {

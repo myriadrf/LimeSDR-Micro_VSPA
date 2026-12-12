@@ -88,7 +88,10 @@ void phy_tmr_configure(void);
 void timer_wait_dma_complete(void);
 void timer_trig_immediate_async(uint16_t id, enum ePhyTimerComparatorTrigger trigger);
 void timer_trig_schedule_async(uint16_t id, enum ePhyTimerComparatorTrigger trigger, uint32_t timestamp);
-void stream_trig_schedule_async(uint32_t timestamp);
+// Rx allowed comparators raised by the stream start: PHY_TIMER_COMP_CH1_RX_ALLOWED and the following ones
+#define STREAM_RX_ALLOWED_COUNT 4
+// Raises Rx allowed comparator PHY_TIMER_COMP_CH1_RX_ALLOWED + i at origin + rx_delay[i]
+void stream_trig_schedule_async(uint32_t origin, const uint32_t rx_delay[STREAM_RX_ALLOWED_COUNT]);
 
 static inline void timer_wait_done() {
     if (PHYTIMERS_THROUGH_M4) {

@@ -26,7 +26,9 @@ typedef enum { RX_WORK_DDR, RX_WORK_DFT } rx_work_path_t;
 
 typedef struct RxDDR_lane {
     dma_tcd_t *wip_tcd_output; // back of rx_output_blocks[pipe], being filled
-    uint64_t buf_timestamp; // timestamp of the first sample in the DDR transfer buffer being filled
+    // Phytime ticks from the stream origin to the first ADC sample: the channel's delay_phyticks, set at stream start.
+    // Decimated samples stay on the timestamp grid, and timestamp 0 is the stream origin.
+    uint32_t start_delay;
     rx_work_path_t work_path;
 } rx_pipeline_t;
 
@@ -51,6 +53,8 @@ int rx_set_sample_format(uint16_t lane, iq_sample_format_e format);
 
 void rx_lane_prime(uint16_t lane);
 void rx_lane_stop(uint16_t lane);
+// Fills the delays of the Rx allowed comparators (phytimer.h, stream_trig_schedule_async()) for the stream start
+void rx_stream_start_delays(uint32_t rx_delay[]);
 void rx_stream_started(void);
 
 void rx_ddr_dma_complete(uint16_t lane);
