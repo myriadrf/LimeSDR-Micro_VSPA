@@ -144,8 +144,15 @@ static inline bool is_tx_dma_allowed(void) { return (gpird(1, 1 << 16)); }
 // Converts user facing timestamp (samples count before interpolation) into the phytime (ticks since stream origin) at
 // which its sample is fed to the DAC path: earlier by the channel's delay_phyticks, the delay of the interpolation filters
 // and of the front end as the host computed it, so that it is on air at the timestamp's time.
+// With the clock divider disabled the shift drops bit 32 of the timestamp, which leaves the phytime ambiguous by 2^31
+// ticks: phytime went back by that much when the timestamp crossed 2^32 samples (after 28 s at 153.6 MS/s, 35 s at
+// 122.88), and every later Tx buffer was dropped as late. Tx timestamps are well within 2^30 ticks (14 s) of the current
+// time, so the candidate nearer to it is the right one.
 static inline uint32_t ts_to_phytime(uint32_t ts, const vspa_channel_config_t *cfg) {
-    return ((ts << cfg->oversample_exponent) >> cfg->clock_divider_disabled) - cfg->delay_phyticks;
+    uint32_t phytime = (ts << cfg->oversample_exponent) >> cfg->clock_divider_disabled;
+    if (cfg->clock_divider_disabled)
+        phytime += (phytime_now() - stream_origin_phyticks - phytime + 0x40000000u) & 0x80000000u;
+    return phytime - cfg->delay_phyticks;
 }
 
 static inline cfixed16_t *tx_ddr_next_enq_buffer(const tx_ddr_pipeline_t *tx) {
