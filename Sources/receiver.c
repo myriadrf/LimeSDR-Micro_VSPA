@@ -15,7 +15,11 @@
 #include "phytimer.h"
 #include "proxy_data.h"
 #include "nco_correlator.h"
+#if MAX_DECIMATION_EXPONENT > 0
 #include "decimation/decimation.h"
+#else
+#define DEC_INPUT_COUNT AXIQ_XFER_SAMPLES_COUNT // no decimation in this build
+#endif
 
 #include "ditfft.h"
 
@@ -88,7 +92,16 @@ adc_pipeline_t rx_adc[RX_PIPE_COUNT] = {
 vspa_channel_config_t rx_channel_cfg[RX_CHANNEL_COUNT];
 
 static inline const vspa_channel_config_t *rx_pipe_cfg(uint16_t pipe) { return &rx_channel_cfg[rx_adc[pipe].channel]; }
-static inline uint16_t rx_pipe_exponent(uint16_t pipe) { return rx_pipe_cfg(pipe)->oversample_exponent; }
+// Decimation exponent, 0 in a build without decimation whatever the host set
+static inline uint16_t rx_pipe_exponent(uint16_t pipe) {
+    return MAX_DECIMATION_EXPONENT > 0 ? rx_pipe_cfg(pipe)->oversample_exponent : 0;
+}
+
+static inline void rx_decimation_clear(uint16_t pipe) {
+#if MAX_DECIMATION_EXPONENT > 0
+    decimation_clear(&dec_pipe[pipe]);
+#endif
+}
 
 // Converts ADC sample time (phytime ticks since stream origin) into user facing timestamp (samples count after decimation).
 // With the ADC clock divider disabled, one PHY timer tick is two ADC samples.
@@ -304,10 +317,8 @@ static void rx_resync(uint16_t pipe) {
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
     const axiq_config_t *const axiq = afe->config;
 
-    decimation_pipeline_t *const dec = &dec_pipe[pipe];
-
     // partially accumulated DDR block is dropped, filter history is not contiguous with restarted samples
-    decimation_clear(&dec_pipe[pipe]);
+    rx_decimation_clear(pipe);
     rx_wip_tcd_discontinuity(pipe, IQSTREAM_TRUNCATED);
 
     // keep restarted samples on the decimated samples grid, which is offset by the decimation delay
@@ -356,10 +367,10 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     cfixed16_t *const dest = ddr_next_enq_buffer(ddr);
 
-    decimation_pipeline_t *const dec = &dec_pipe[pipe];
-
     // read once, the host may write the config at any time
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
+#if MAX_DECIMATION_EXPONENT > 0
+    decimation_pipeline_t *const dec = &dec_pipe[pipe];
     const uint16_t exponent = cfg->oversample_exponent;
 
     cfixed16_t *buffer_to_scale;
@@ -371,8 +382,14 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
         dec->samples_produced = DDR_XFER_SAMPLE_COUNT;
         buffer_to_scale = buffer;
     }
+    const bool output_ready = dec->samples_produced >= DDR_XFER_SAMPLE_COUNT;
+#else
+    const uint16_t exponent = 0;
+    cfixed16_t *const buffer_to_scale = buffer;
+    const bool output_ready = true;
+#endif
 
-    if (dec->samples_produced >= DDR_XFER_SAMPLE_COUNT) {
+    if (output_ready) {
         rhf_rhf_rsp_vMultiSclr_asm(dest, buffer_to_scale, &downscalefactor[pipe], DDR_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES);
         if (dmac_is_complete(1 << ddr->dma_channel))
             rx_ddr_dma_complete(pipe);
@@ -382,7 +399,9 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
         const uint64_t end_phyticks = buffer_time + (ADC_XFER_SAMPLE_COUNT >> clock_divider_disabled) - rx->start_delay;
         const uint64_t timestamp = phyticks_to_ts(end_phyticks, exponent, clock_divider_disabled) - DDR_XFER_SAMPLE_COUNT;
         rx_lane_try_ddr_enqueue(pipe, dest, timestamp);
+#if MAX_DECIMATION_EXPONENT > 0
         decimate_output_consume(dec);
+#endif
     }
 }
 
@@ -439,7 +458,7 @@ static void rx_half_duplex_drop(uint16_t pipe) {
     rx->in_gap = true;
     rx->gap_flag_pending = true;
     TRACE_EVENT(T_RX_HD_GAP, DEFAULT_THREAD_ID, 0);
-    decimation_clear(&dec_pipe[pipe]);
+    rx_decimation_clear(pipe);
     rx_wip_tcd_discontinuity(pipe, IQSTREAM_TRUNCATED);
 }
 
@@ -530,7 +549,7 @@ void rx_lane_prime(uint16_t pipe) {
     rx_adc_pipe_reset(adc);
     rx_ddr_pipe_reset(pipe, ddr_write_buffer[pipe]);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
-    decimation_clear(&dec_pipe[pipe]);
+    rx_decimation_clear(pipe);
 }
 
 void rx_stream_start_delays(uint32_t rx_delay[]) {

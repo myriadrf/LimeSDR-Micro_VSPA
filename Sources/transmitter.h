@@ -37,8 +37,27 @@ extern vspa_dma_hif_t tx_hdma[TX_PIPE_COUNT];
 // so the ring slots are kept separately (enq_slot/cpl_slot/consumed_slot, as in Lukas's ring); the counters only count.
 #define TX_DDR_RING 6
 
+// Host DDR reads go to up to TX_DDR_MAX_CHANNELS DMA channels (vspa_channel_config_t::tx_ddr_extra_channels, as far as
+// the build has them, fw_config.h), DDR_RD_DMA_CHANNEL_1 and the next ones, each with at most MAX_DMA_ENQ reads queued.
+// Each channel completes its reads in order, the channels complete them in any order.
+#define TX_DDR_DMA_MASK (((1 << TX_DDR_MAX_CHANNELS) - 1) << DDR_RD_DMA_CHANNEL_1)
+
+typedef struct TxDDR_channel {
+    uint32_t count_enque;
+    uint32_t count_complete;
+    uint8_t slots[MAX_DMA_ENQ]; // ring slots of the reads in flight, indexed by their count & 1
+} tx_ddr_channel_t;
+
 typedef struct TxDDR_lane {
-    ddr_pipeline_t ddr; // its meta[] is unused, Tx keeps its own meta ring
+    // its meta[] and dma_channel are unused, Tx keeps its own meta ring and channels. count_dmac_complete counts the
+    // reads completed in ring order: a read that completes before an earlier one on the other channel waits in
+    // done_mask.
+    ddr_pipeline_t ddr;
+    tx_ddr_channel_t channels[TX_DDR_MAX_CHANNELS];
+    uint8_t channel_count; // DMA channels in use, set at reset
+    uint8_t next_channel; // the channel the next read prefers, they take turns
+    uint8_t multi_burst_mask; // channels that read with multi-burst DMA, set at reset
+    uint8_t done_mask; // ring slots whose reads completed out of ring order
     tx_meta_t meta[TX_DDR_RING];
     uint16_t ready_buffer_offset;
     uint8_t enq_slot; // ring slot of the next DDR read (count_dmac_enque mod ring_len)
@@ -79,8 +98,6 @@ void transmitter_init(void);
 int tx_select_channel(uint16_t pipe, e_tx_channel channel);
 int tx_set_sample_format(uint16_t lane, iq_sample_format_e format);
 
-void tx_lane_ddr_enable(uint16_t lane, bool enable);
-
 void tx_lane_prime(uint16_t lane);
 void tx_lane_abort(uint16_t lane);
 
@@ -97,7 +114,6 @@ void tx_check_axiq_status(void);
 // time its START is scheduled) or the last one that ended. Rx asks for its ADC buffers in order, shortly after each ends.
 bool tx_window_overlaps(uint32_t begin, uint32_t end);
 
-void tx_deffered_start(void);
 void tx_external_trigger(void);
 
 #endif /* IQMOS_RX_H_ */

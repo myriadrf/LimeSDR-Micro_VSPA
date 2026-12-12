@@ -52,3 +52,18 @@ target_link_libraries(limesdr-micro-iqplayer PUBLIC
     interpolator
 )
 set_target_properties(limesdr-micro-iqplayer PROPERTIES LINK_DEPENDS ${LA9310_LINKER_SCRIPT})
+
+# Build for sample rates above 122.88 MS/s: no decimation and interpolation, Tx samples read from host memory on two DMA
+# channels (fw_config.h, VSPA_HIGH_RATE)
+add_executable(limesdr-micro-iqplayer-hr
+    ${COMMON_IQPLAYER_SOURCE}
+)
+target_compile_definitions(limesdr-micro-iqplayer-hr PRIVATE VSPA_HIGH_RATE)
+target_link_options(limesdr-micro-iqplayer-hr PUBLIC ${COMMON_LINK_OPTIONS}
+    LINKER:-Map,${EXECUTABLE_OUTPUT_PATH}/limesdr-micro-iqplayer-hr.map
+)
+target_link_libraries(limesdr-micro-iqplayer-hr PUBLIC
+    vspa-kernel
+    vspa-sdk
+)
+set_target_properties(limesdr-micro-iqplayer-hr PROPERTIES LINK_DEPENDS ${LA9310_LINKER_SCRIPT})

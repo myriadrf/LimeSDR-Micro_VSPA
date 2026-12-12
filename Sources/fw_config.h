@@ -3,13 +3,23 @@
 
 #include <stdint.h>
 
+// VSPA_HIGH_RATE: the firmware build for sample rates above 122.88 MS/s (limesdr-micro-iqplayer-hr). It has no
+// decimation and interpolation, which leaves PRAM for reading Tx samples from host memory on two DMA channels.
+#ifdef VSPA_HIGH_RATE
+#define MAX_DECIMATION_EXPONENT 0
+#define MAX_INTERPOLATION_EXPONENT 0
+#define TX_DDR_MAX_CHANNELS 4
+#else
+#define MAX_DECIMATION_EXPONENT 7
+#define MAX_INTERPOLATION_EXPONENT 7
+#define TX_DDR_MAX_CHANNELS 1
+#endif
+
 #define RX_CHANNEL_COUNT 4
 #define RX_PIPE_COUNT 1
-#define MAX_DECIMATION_EXPONENT 7
 
 #define TX_CHANNEL_COUNT 1
 #define TX_PIPE_COUNT 1
-#define MAX_INTERPOLATION_EXPONENT 7
 
 #define SAMPLES_IN_DMEM_LINE 32
 

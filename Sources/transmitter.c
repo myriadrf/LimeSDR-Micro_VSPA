@@ -10,7 +10,9 @@
 
 #include "dma_common.h"
 #include "iqstream_signals.h"
+#if MAX_INTERPOLATION_EXPONENT > 0
 #include "interpolation/interpolation.h"
+#endif
 
 #include "opstatus.h"
 #include "vspa_iqstream.h"
@@ -38,7 +40,11 @@ static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 // When the interpolator needs work memory (more than one kernel stage, x8 and up), the ring's last TX_DDR_RING_INT_SLOTS
 // slots hold it instead: the VCPU DMEM has no room for it. At x8 one DDR buffer lasts 8 DAC buffers, so the shorter ring
 // still holds far more DAC time than the full one does without interpolation.
+#if MAX_INTERPOLATION_EXPONENT > 0
 #define TX_DDR_RING_INT_SLOTS ((INT_WORK_MEMORY_COUNT + DDR_XFER_SAMPLE_COUNT - 1) / DDR_XFER_SAMPLE_COUNT)
+#else
+#define TX_DDR_RING_INT_SLOTS 0
+#endif
 #if TX_DDR_RING_INT_SLOTS >= TX_DDR_RING - MAX_DMA_ENQ
 #error "interpolator work memory leaves too few Tx DDR ring slots"
 #endif
@@ -104,7 +110,16 @@ bool tx_window_overlaps(uint32_t begin, uint32_t end) {
 }
 
 // Interpolation exponent of the channel the pipe streams
-static inline uint16_t tx_pipe_exponent(uint16_t pipe) { return tx_channel_cfg[tx_dac[pipe].channel].oversample_exponent; }
+// 0 in a build without interpolation, whatever the host set
+static inline uint16_t tx_pipe_exponent(uint16_t pipe) {
+    return MAX_INTERPOLATION_EXPONENT > 0 ? tx_channel_cfg[tx_dac[pipe].channel].oversample_exponent : 0;
+}
+
+static inline void tx_interpolation_clear(uint16_t pipe) {
+#if MAX_INTERPOLATION_EXPONENT > 0
+    interpolation_clear(&int_pipe[pipe]);
+#endif
+}
 
 // PHY timer ticks a DAC buffer of the channel lasts. With the DAC clock divider disabled, one tick is two DAC samples.
 static inline uint32_t dac_buffer_phyticks(const dac_pipeline_t *dac) {
@@ -133,6 +148,37 @@ static inline cfixed16_t *tx_ddr_next_enq_buffer(const tx_ddr_pipeline_t *tx) {
     return tx->ddr.base_buffer + tx->enq_slot * DDR_XFER_SAMPLE_COUNT;
 }
 
+static inline uint16_t tx_ddr_dma_channel(uint16_t channel) { return DDR_RD_DMA_CHANNEL_1 + channel; }
+
+static inline uint16_t tx_ddr_channel_in_flight(const tx_ddr_channel_t *ch) { return ch->count_enque - ch->count_complete; }
+
+// DMA channels in use, a constant 1 in a build with one, so that the code for more folds away
+static inline uint8_t tx_ddr_channel_count(const tx_ddr_pipeline_t *tx) { return TX_DDR_MAX_CHANNELS > 1 ? tx->channel_count : 1; }
+
+// @return the DMA channel (index) the next read goes to, -1 if all have their maximum of reads queued
+static inline int16_t tx_ddr_pick_channel(const tx_ddr_pipeline_t *tx) {
+    const uint8_t count = tx_ddr_channel_count(tx);
+    if (count == 1)
+        return tx_ddr_channel_in_flight(&tx->channels[0]) < MAX_DMA_ENQ ? 0 : -1;
+    uint8_t c = tx->next_channel;
+    for (uint8_t i = 0; i < count; ++i, c = c + 1 == count ? 0 : c + 1)
+        if (tx_ddr_channel_in_flight(&tx->channels[c]) < MAX_DMA_ENQ)
+            return c;
+    return -1;
+}
+
+// Empties the DMA channels: aborts their reads, waits for them to stop and clears their flags, which aborted reads or
+// one that completed just before the abort still set. Counted by tx_ddr_complete() after the counters are reset, they
+// would advance them past the reads enqueued.
+static void tx_ddr_channels_reset(tx_ddr_pipeline_t *tx) {
+    dmac_abort(TX_DDR_DMA_MASK);
+    WAIT_FOR(!dmac_is_running(TX_DDR_DMA_MASK), VSPA_DEFAULT_TIMEOUT);
+    dma_clear_all_bits(TX_DDR_DMA_MASK);
+    memset16(tx->channels, 0, sizeof(tx->channels));
+    tx->next_channel = 0;
+    tx->done_mask = 0;
+}
+
 static inline tx_meta_t *dac_next_enq_meta(dac_pipeline_t *pipe) { return &pipe->meta[pipe->afe.count_dmac_enque & 0x1]; }
 
 static inline tx_meta_t *dac_next_free_meta(dac_pipeline_t *pipe) { return &pipe->meta[pipe->afe.buffers_prepared & 0x1]; }
@@ -141,12 +187,12 @@ static inline tx_meta_t *dac_next_complete_meta(dac_pipeline_t *pipe) { return &
 
 static inline void dac_stop_immediate() { timer_trig_immediate_async(PHY_TIMER_COMP_CH5_TX_ALLOWED, ePhyTimerComparatorOut0); }
 
-// @brief Attempt to enque all available DDR buffers (free ring slots, at most MAX_DMA_ENQ reads in flight)
+// @brief Attempt to enque all available DDR buffers (free ring slots, at most MAX_DMA_ENQ reads in flight per channel)
 static void tx_initial_ddr_enque(uint16_t pipe) {
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     for (int i = 0; i < tx->ring_len; ++i) {
         const uint16_t in_use = ddr_tx_buffers_in_use(&tx->ddr);
-        if (in_use >= tx->ring_len || ddr_xfer_in_flight(&tx->ddr) >= MAX_DMA_ENQ)
+        if (in_use >= tx->ring_len || tx_ddr_pick_channel(tx) < 0)
             break;
         tx_lane_try_ddr_enqueue(pipe, true);
         if (ddr_tx_buffers_in_use(&tx->ddr) == in_use)
@@ -178,7 +224,8 @@ static void tx_host_dma_reset(uint16_t pipe) {
 }
 
 // Empties the DDR ring. Its length depends on the channel's interpolation: from x8 up the interpolator takes the last
-// ring slot(s) as its work memory, so the exponent must not cross that limit until the next reset.
+// ring slot(s) as its work memory, so the exponent must not cross that limit until the next reset. The DMA channels
+// used are also set here, from the channel's config.
 static void tx_ddr_reset(uint16_t pipe) {
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     timer_trig_immediate_async(PHY_TIMER_COMP_VSPA_GO_1, ePhyTimerComparatorOut0);
@@ -186,15 +233,17 @@ static void tx_ddr_reset(uint16_t pipe) {
     tx->enq_slot = tx->cpl_slot = tx->consumed_slot = 0;
     tx->ready_buffer_offset = 0;
     tx->flush_remaining = 0;
+#if MAX_INTERPOLATION_EXPONENT > 0
     tx->ring_len = interpolation_needs_work_memory(tx_pipe_exponent(pipe)) ? TX_DDR_RING - TX_DDR_RING_INT_SLOTS : TX_DDR_RING;
-    interpolation_clear(&int_pipe[pipe]);
+#else
+    tx->ring_len = TX_DDR_RING;
+#endif
+    const vspa_channel_config_t cfg = tx_channel_cfg[tx_dac[pipe].channel];
+    tx->channel_count = cfg.tx_ddr_extra_channels + 1 > TX_DDR_MAX_CHANNELS ? TX_DDR_MAX_CHANNELS : cfg.tx_ddr_extra_channels + 1;
+    tx->multi_burst_mask = cfg.tx_ddr_multi_burst ? (cfg.tx_ddr_multi_burst_extra << 1) | 1 : 0;
+    tx_interpolation_clear(pipe);
     // memset16(tx->meta, 0, sizeof(tx->meta));
-
-    const uint32_t dma_mask = (1 << tx->ddr.dma_channel);
-    dmac_abort(dma_mask);
-    WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
-
-    dma_clear_all_bits(dma_mask);
+    tx_ddr_channels_reset(tx);
 }
 
 int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
@@ -209,7 +258,6 @@ int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
     const uint16_t dac_allowed = tx_dac[pipe].afe.config->phytimer_id;
     tx_tdd_set_dac_allowed_comparator(dac_allowed);
 
-    tx_ddr[pipe].ddr.dma_channel = DDR_RD_DMA_CHANNEL_1; // + pipe;
     tx_ddr_reset(pipe);
     tx_host_dma_reset(pipe);
     return lime_Result_Success;
@@ -223,8 +271,11 @@ void tx_lane_try_ddr_enqueue(uint16_t pipe, bool vcpu_trig) {
 
     if (tx_pipe[pipe].generate_tone)
         return;
-    // ring full, or the DMA channel already has its maximum of reads in flight
-    if (ddr_tx_buffers_in_use(ddr) >= tx->ring_len || ddr_xfer_in_flight(ddr) >= MAX_DMA_ENQ)
+    // ring full, or the DMA channels already have their maximum of reads in flight
+    if (ddr_tx_buffers_in_use(ddr) >= tx->ring_len)
+        return;
+    const int16_t channel = tx_ddr_pick_channel(tx);
+    if (channel < 0)
         return;
 
     const uint32_t tcd_count = tcd_fifo_size(&hdma->tcd_table);
@@ -310,18 +361,23 @@ void tx_lane_try_ddr_enqueue(uint16_t pipe, bool vcpu_trig) {
     // It seems that when PLATFORM_CLOCK is <30MHz, DMAC_MBRE can potentially result in
     // DMA getting stuck in running state and never complete. Exact reasons unknown, and
     // the clock limit is rough observation not guarantee.
-    uint32_t dma_ctrl = DMAC_RDC | ddr->dma_channel;
+    const uint16_t dma_channel = tx_ddr_dma_channel(channel);
+    uint32_t dma_ctrl = DMAC_RDC | dma_channel;
     // Multi-burst reads (2101c9f) are off unless the host asks for them: on lp1 at 30.72 MS/s without interpolation
     // (oversampling 1) they made the DDR read of a burst's last transfer complete late (DAC starved at every few bursts'
     // tail), left the read channel stuck after a session (the next session never got a DDR completion), and cut the OAI
     // UE's DL TCP from 9.2-10.1 to 0.24-3.9 Mbit/s. Single-burst reads are latency bound at about 104.8k transfers/s
     // (214 MB/s), short of the 120k/s that 61.44 MS/s needs, so the host enables them for high sample rates.
-    if (tx_channel_cfg[tx_dac[pipe].channel].tx_ddr_multi_burst)
+    if (tx->multi_burst_mask & (1 << channel))
         dma_ctrl |= DMAC_MBRE;
     if (vcpu_trig)
         dma_ctrl |= DMAC_TRIG_VCPU;
     iowr(DMA_XFR_CTRL, dma_ctrl);
-    TRACE_DMA_BEGIN(ddr->dma_channel, ddr->count_dmac_enque & 1);
+    tx_ddr_channel_t *const ch = &tx->channels[channel];
+    TRACE_DMA_BEGIN(dma_channel, ch->count_enque & 1);
+    ch->slots[ch->count_enque & 1] = tx->enq_slot;
+    ++ch->count_enque;
+    tx->next_channel = channel + 1 == tx_ddr_channel_count(tx) ? 0 : channel + 1;
 
     ++ddr->count_dmac_enque;
     tx->enq_slot = tx_ddr_next_slot(tx, tx->enq_slot);
@@ -428,6 +484,7 @@ static inline void dac_enq_pending_buffer(dac_pipeline_t *pipe) {
 // DAC buffers of zero input needed after the burst's last DDR buffer, so that the interpolator outputs the whole response
 // to the burst's samples. Without them the samples still in the filters' history are never output and the DAC holds its
 // last value instead (e.g. at x2 the last 8 samples of a burst that ends within 8 samples of a DDR buffer's end).
+#if MAX_INTERPOLATION_EXPONENT > 0
 static uint8_t tx_interpolation_flush_count(uint16_t exponent, uint16_t samples) {
     const int32_t outputs_past_buffer = ((int32_t)samples << exponent) + interpolation_tail_count(exponent) -
                                         ((int32_t)DDR_XFER_SAMPLE_COUNT << exponent);
@@ -435,6 +492,7 @@ static uint8_t tx_interpolation_flush_count(uint16_t exponent, uint16_t samples)
         return 0;
     return (outputs_past_buffer + DAC_XFER_SAMPLE_COUNT - 1) / DAC_XFER_SAMPLE_COUNT;
 }
+#endif
 
 static void ddr_to_dac_work(uint16_t pipe) {
     TRACE_START_DURATION(t1);
@@ -450,6 +508,7 @@ static void ddr_to_dac_work(uint16_t pipe) {
     dac_meta->flags = ddr_meta->flags;
     dac_meta->phytime = ddr_meta->phytime;
 
+#if MAX_INTERPOLATION_EXPONENT > 0
     const uint16_t exponent = tx_pipe_exponent(pipe);
     if (exponent) {
         if (ddr_meta->flags & IQSTREAM_TRX_START) {
@@ -490,7 +549,9 @@ static void ddr_to_dac_work(uint16_t pipe) {
             tx_lane_try_ddr_enqueue(pipe, true);
         }
 
-    } else {
+    } else
+#endif
+    {
         tx_qec_correction(dac->channel, dac_dest, ddr_src, DAC_DMEM_LINES_COUNT);
         rhf_rhf_rsp_vMultiSclr_asm(dac_dest, dac_dest, &upscalefactor[pipe], DAC_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES);
         TRACE_DURATION(T_TX_WORK, DEFAULT_THREAD_ID, t1);
@@ -565,25 +626,21 @@ static void tx_drop_ddr(uint16_t pipe) {
     ddr_pipeline_t *const ddr = &tx->ddr;
     tx_stats.dfe_drop += ddr_tx_buffers_in_use(ddr);
 
-    const uint32_t dma_mask = 1 << ddr->dma_channel;
-    // DDR reads that were enqueued and haven't completed, at most a ring's worth
+    // DDR reads that were enqueued and not yet completed in ring order, at most a ring's worth. The TCDs they end are
+    // done for the host.
     const uint32_t in_flight = ddr->count_dmac_enque - ddr->count_dmac_complete;
     if (in_flight != 0 && in_flight <= tx->ring_len) {
-        dmac_abort(dma_mask);
-        uint32_t in_flight_flags = 0;
+        uint16_t tcds_ended = 0;
         uint8_t slot = tx->cpl_slot;
         for (uint32_t i = 0; i < in_flight; ++i, slot = tx_ddr_next_slot(tx, slot))
-            in_flight_flags |= tx->meta[slot].flags;
-        if (in_flight_flags & IQSTREAM_DMA_TCD_END) {
-            ++tx_hdma[pipe].tcd_table.done;
+            if (tx->meta[slot].flags & IQSTREAM_DMA_TCD_END)
+                ++tcds_ended;
+        if (tcds_ended) {
+            tx_hdma[pipe].tcd_table.done += tcds_ended;
             vspa_to_host_signal(tx_hdma[pipe].vth_tcd_done_flag_mask);
         }
     }
-    // The aborted reads, or one that completed just before the abort, still set the channel's complete flag. Counted by
-    // tx_ddr_complete() after the counters below are reset, it would put count_dmac_complete ahead of count_dmac_enque.
-    // Wait for the channel to stop, then clear its flags.
-    WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
-    dma_clear_all_bits(dma_mask);
+    tx_ddr_channels_reset(tx);
 
     // tx_stats.dfe_compl = 0;
     // tx_stats.dfe_enq = 0;
@@ -594,39 +651,59 @@ static void tx_drop_ddr(uint16_t pipe) {
     tx->ready_buffer_offset = 0;
     tx->flush_remaining = 0;
     memset16(tx->meta, 0, sizeof(tx->meta));
-    interpolation_clear(&int_pipe[pipe]);
+    tx_interpolation_clear(pipe);
 }
 
+// Writes that complete together set a channel's complete flag only once, so each flag is cleared first, then every read
+// queued on its channel counts as complete unless the channel still runs, in which case the last one does not. A read
+// that completes after the clear sets the flag again. A flag with no read queued is stale (from before an abort).
 void tx_ddr_complete(uint16_t pipe) {
     TRACE_START_DURATION(t1);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     ddr_pipeline_t *const ddr = &tx->ddr;
-    TRACE_DMA_END(ddr->dma_channel, ddr->count_dmac_complete & 1);
-    dmac_clear_complete(1 << ddr->dma_channel);
-    dmac_clear_event(1 << ddr->dma_channel);
-    // a completion with no read in flight is stale (from before an abort), it must not advance the counters
-    if (ddr->count_dmac_complete == ddr->count_dmac_enque)
-        return;
 
-    tx_meta_t *const ddr_meta = tx_ddr_next_completed_meta(tx);
-    ++ddr->count_dmac_complete;
-    tx->cpl_slot = tx_ddr_next_slot(tx, tx->cpl_slot);
-    ++tx_stats.dfe_compl;
+    for (uint16_t c = 0; c < tx_ddr_channel_count(tx); ++c) {
+        const uint32_t dma_mask = 1 << tx_ddr_dma_channel(c);
+        if (!dmac_is_complete(dma_mask))
+            continue;
+        dmac_clear_complete(dma_mask);
+        dmac_clear_event(dma_mask);
+        tx_ddr_channel_t *const ch = &tx->channels[c];
+        uint16_t completed = tx_ddr_channel_in_flight(ch);
+        if (completed > 1 && dmac_is_running(dma_mask))
+            --completed;
+        for (; completed > 0; --completed) {
+            TRACE_DMA_END(tx_ddr_dma_channel(c), ch->count_complete & 1);
+            tx->done_mask |= 1 << ch->slots[ch->count_complete & 1];
+            ++ch->count_complete;
+        }
+    }
+
+    // release the completed reads in ring order
+    bool any = false;
+    while (tx->done_mask & (1 << tx->cpl_slot)) {
+        tx->done_mask &= ~(1 << tx->cpl_slot);
+        tx_meta_t *const ddr_meta = tx_ddr_next_completed_meta(tx);
+        ++ddr->count_dmac_complete;
+        tx->cpl_slot = tx_ddr_next_slot(tx, tx->cpl_slot);
+        ++tx_stats.dfe_compl;
+        any = true;
+        if (ddr_meta->flags & IQSTREAM_DMA_TCD_END) {
+            ++tx_hdma[pipe].tcd_table.done;
+            ++proxy.tx_dma_done;
+            proxy_dirty = true;
+            vspa_to_host_signal(tx_hdma[pipe].vth_tcd_done_flag_mask);
+        }
+        TRACE_COUNTER(CNT_DDR_CMPL_ADVANCE, ddr_meta->phytime + stream_origin_phyticks - phytime_now());
+    }
     TRACE_COUNTER(CNT_TX_DDR_ENQ, ddr->count_dmac_enque - ddr->count_dmac_complete);
     TRACE_COUNTER(CNT_TX_DDR_READY, ddr_tx_buffers_ready(ddr));
 
-    if (ddr_meta->flags & IQSTREAM_DMA_TCD_END) {
-        ++tx_hdma[pipe].tcd_table.done;
-        ++proxy.tx_dma_done;
-        proxy_dirty = true;
-        vspa_to_host_signal(tx_hdma[pipe].vth_tcd_done_flag_mask);
-    }
-
-    TRACE_COUNTER(CNT_DDR_CMPL_ADVANCE, ddr_meta->phytime + stream_origin_phyticks - phytime_now());
     afe_pipeline_t *const afe = &tx_dac[pipe].afe;
-    if (afe_dac_buffers_in_use(afe) < MAX_DMA_ENQ)
+    if (any && afe_dac_buffers_in_use(afe) < MAX_DMA_ENQ)
         ddr_to_dac_work(pipe);
-    // read ahead into the free ring slots while the DAC is still busy with earlier buffers
+    // read ahead into the free ring slots while the DAC is still busy with earlier buffers. A read that completed out of
+    // ring order still frees its place in its channel's queue.
     tx_initial_ddr_enque(pipe);
 
     TRACE_DURATION(T_DDR_RD_COMPLETE, DEFAULT_THREAD_ID, t1);
@@ -651,10 +728,12 @@ void transmitter_init(void) {
         tx_set_sample_format(pipe, IQ_SAMPLE_FORMAT_I16);
     }
 
+#if MAX_INTERPOLATION_EXPONENT > 0
     for (uint16_t pipe = 0; pipe < TX_PIPE_COUNT; ++pipe) {
         // interpolator work memory: the last ring slots, used only when interpolation_needs_work_memory()
         interpolation_setup(&int_pipe[pipe], ddr_read_buffer[pipe] + (TX_DDR_RING - TX_DDR_RING_INT_SLOTS) * DDR_XFER_SAMPLE_COUNT);
     }
+#endif
     tx_select_channel(0, VSPA_TX0);
 }
 
@@ -710,7 +789,7 @@ static inline void tx_handle_dac_underrun(void) {
             tx_lane_try_ddr_enqueue(pipe, true);
             tx->ready_buffer_offset = 0;
             tx->flush_remaining = 0; // a dropped burst end needs no flush
-            interpolation_clear(&int_pipe[pipe]); // samples buffered from the dropped buffer must not be output
+            tx_interpolation_clear(pipe); // samples buffered from the dropped buffer must not be output
             TRACE_COUNTER(CNT_TX_DDR_READY, ddr_tx_buffers_ready(ddr));
             continue;
         }
@@ -744,11 +823,6 @@ void tx_lane_prime(uint16_t pipe) {
     proxy.tx_udr = 0;
     proxy.tx_drop = 0;
     proxy_dirty = true;
-}
-
-void tx_lane_ddr_enable(uint16_t pipe, bool enable) {
-    if (enable)
-        tx_lane_prime(pipe);
 }
 
 // Aborts any pending transfers and resets the pipeline's AXIQ FIFO

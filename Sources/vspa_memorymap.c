@@ -22,6 +22,7 @@ const fw_config_t fw_info = {
     .max_interpolation_exponent = MAX_INTERPOLATION_EXPONENT,
     .channel_delay = 1,
     .half_duplex = 1,
+    .tx_ddr_max_channels = TX_DDR_MAX_CHANNELS,
     .rx_channel_count = RX_CHANNEL_COUNT,
     .tx_channel_count = TX_CHANNEL_COUNT,
 };

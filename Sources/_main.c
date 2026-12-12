@@ -237,7 +237,7 @@ static inline void ProcessMBox(void) {
 #define CONTROL_GO_REASON_HOST (1 << 0)
 
 void ProcessTxDMA(void) {
-    if (dmac_is_complete(1 << 7))
+    if (dmac_is_complete(TX_DDR_DMA_MASK))
         tx_ddr_complete(0);
     tx_check_axiq_status();
     if (dmac_event(1 << 11))
