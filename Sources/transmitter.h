@@ -93,6 +93,10 @@ int tx_tone_enable(uint16_t lane, bool enable);
 void host_submitted_tx_tcd(uint16_t lane);
 void tx_check_axiq_status(void);
 
+// Rx half duplex: whether the phytime range [begin, end) overlaps a Tx transmission window, the current one (from the
+// time its START is scheduled) or the last one that ended. Rx asks for its ADC buffers in order, shortly after each ends.
+bool tx_window_overlaps(uint32_t begin, uint32_t end);
+
 void tx_deffered_start(void);
 void tx_external_trigger(void);
 

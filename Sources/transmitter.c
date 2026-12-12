@@ -80,6 +80,29 @@ struct TxWindowStats {
 // Written by host through the features map (VSPA_CHANNEL_TX_CONFIG_ARRAY)
 vspa_channel_config_t tx_channel_cfg[TX_CHANNEL_COUNT];
 
+// The last Tx transmission window that ended, absolute phytimes, for Rx half duplex (tx_window_overlaps()). Empty when
+// begin == end. The next window's START may be scheduled right after the GO_1 that closes it, before Rx has seen the
+// ADC buffers that overlap its end.
+static struct {
+    uint32_t begin;
+    uint32_t end;
+} tx_last_window;
+
+static inline void tx_window_record(const dac_pipeline_t *dac, uint32_t end) {
+    tx_last_window.begin = dac->start_phytime;
+    tx_last_window.end = end;
+}
+
+bool tx_window_overlaps(uint32_t begin, uint32_t end) {
+    const dac_pipeline_t *const dac = &tx_dac[0];
+    if ((int32_t)(begin - tx_last_window.end) < 0 && (int32_t)(end - tx_last_window.begin) > 0)
+        return true;
+    // the current window lasts at least until its END, which is not known yet while end_scheduled is false
+    if (dac->in_progress && (int32_t)(end - dac->start_phytime) > 0)
+        return !dac->end_scheduled || (int32_t)(begin - dac->end_go_phytime) < 0;
+    return false;
+}
+
 // Interpolation exponent of the channel the pipe streams
 static inline uint16_t tx_pipe_exponent(uint16_t pipe) { return tx_channel_cfg[tx_dac[pipe].channel].oversample_exponent; }
 
@@ -144,6 +167,7 @@ static void tx_dac_reset(dac_pipeline_t *dac) {
     dac->end_deferred = false;
     dac->force_start = false;
     memset16(dac->meta, 0, sizeof(dac->meta));
+    tx_last_window.begin = tx_last_window.end = 0;
 }
 
 static void tx_host_dma_reset(uint16_t pipe) {
@@ -664,6 +688,8 @@ static inline void tx_handle_dac_underrun(void) {
     // tx_lane_prime() does, otherwise the restarted burst is never clocked out.
     axiq_pipe_enable(dac->afe.config);
 
+    if (dac->in_progress)
+        tx_window_record(dac, phytime_now());
     dac->in_progress = false;
     dac->end_scheduled = false;
     dac->end_deferred = false;
@@ -803,6 +829,7 @@ void tx_check_axiq_status(void) {
 
 // The current transmission window has ended: allow the next START and enqueue the DAC buffers waiting for it.
 static void tx_window_closed(dac_pipeline_t *dac) {
+    tx_window_record(dac, dac->end_scheduled ? dac->end_go_phytime : phytime_now());
     dac->in_progress = false;
     dac->end_scheduled = false;
     dac->end_deferred = false;

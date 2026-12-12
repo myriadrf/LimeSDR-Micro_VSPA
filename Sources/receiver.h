@@ -30,6 +30,8 @@ typedef struct RxDDR_lane {
     // Decimated samples stay on the timestamp grid, and timestamp 0 is the stream origin.
     uint32_t start_delay;
     rx_work_path_t work_path;
+    bool in_gap; // half duplex: the last ADC buffer overlapped a Tx window and was dropped
+    bool gap_flag_pending; // half duplex: the next TCD to get samples follows a gap, flag it IQSTREAM_HALF_DUPLEX_GAP
     // The end of the TCD being filled is marked on a DDR write in flight (its last one, or it was ended early by a
     // discontinuity): it is completed when that write completes, before the next TCD is loaded.
     bool finish_pending;

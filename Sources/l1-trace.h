@@ -42,6 +42,7 @@ enum {
     T_MBOX,
     T_PROXY,
     T_META,
+    T_RX_HD_GAP,
 };
 
 typedef struct l1_trace_state_s {

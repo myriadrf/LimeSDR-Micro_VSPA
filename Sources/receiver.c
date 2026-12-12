@@ -155,6 +155,8 @@ static inline void rx_ddr_pipe_reset(uint16_t pipe, cfixed16_t *buffer) {
     rx_wip_tcd[pipe].size = 0;
     rx_wip_tcd[pipe].flags = 0;
     rx_pipe[pipe].finish_pending = false;
+    rx_pipe[pipe].in_gap = false;
+    rx_pipe[pipe].gap_flag_pending = false;
 
     tcd_fifo_reset(&rx_hdma[pipe].tcd_table);
     tcd_fifo_reset(&rx_output_blocks[pipe]);
@@ -272,6 +274,10 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
 
     if (rx->wip_tcd_output->size == 0) {
         // first samples going into the TCD buffer
+        if (rx->gap_flag_pending) {
+            rx->wip_tcd_output->flags |= IQSTREAM_HALF_DUPLEX_GAP;
+            rx->gap_flag_pending = false;
+        }
         rx->wip_tcd_output->la9310_mem_address = tcd->la9310_mem_address;
         rx->wip_tcd_output->timestamp_lsb = (uint32_t)timestamp;
         rx->wip_tcd_output->timestamp_msb = (uint32_t)(timestamp >> 32);
@@ -416,6 +422,30 @@ static inline void adc_dma_complete(uint16_t pipe) {
     TRACE_DURATION(T_ADC_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
+// Half duplex: whether the ADC buffer that starts at buffer_time (ADC sample time since the stream origin) overlaps a Tx
+// transmission window. Gaps are whole ADC buffers, the ADC keeps sampling and its buffers keep their timing.
+static inline bool rx_half_duplex_gap(uint16_t pipe, uint64_t buffer_time) {
+    const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
+    if (!cfg->half_duplex)
+        return false;
+    const uint32_t begin = stream_origin_phyticks + (uint32_t)buffer_time;
+    return tx_window_overlaps(begin, begin + (ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled));
+}
+
+// Drops an ADC buffer in a half duplex gap. At the gap's start the host buffer being filled is completed, the samples
+// after the gap go into the next one with their own timestamp, flagged as following a gap, and the decimation filters
+// restart.
+static void rx_half_duplex_drop(uint16_t pipe) {
+    rx_pipeline_t *const rx = &rx_pipe[pipe];
+    if (rx->in_gap)
+        return;
+    rx->in_gap = true;
+    rx->gap_flag_pending = true;
+    TRACE_EVENT(T_RX_HD_GAP, DEFAULT_THREAD_ID, 0);
+    decimation_clear(&dec_pipe[pipe]);
+    rx_wip_tcd_discontinuity(pipe, IQSTREAM_TRUNCATED);
+}
+
 void rx_pipe_process(uint16_t pipe) {
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
@@ -431,16 +461,21 @@ void rx_pipe_process(uint16_t pipe) {
         return;
     }
 
-    rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT);
+    if (rx_pipe[pipe].work_path == RX_WORK_DDR && rx_half_duplex_gap(pipe, buffer_time)) {
+        rx_half_duplex_drop(pipe);
+    } else {
+        rx_pipe[pipe].in_gap = false;
+        rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT);
 
-    switch (rx_pipe[pipe].work_path) {
-    case RX_WORK_DFT:
-        rx_work_to_dft(pipe, completed_buffer);
-        break;
-    case RX_WORK_DDR:
-    default:
-        rx_work_to_ddr(pipe, completed_buffer, buffer_time);
-        break;
+        switch (rx_pipe[pipe].work_path) {
+        case RX_WORK_DFT:
+            rx_work_to_dft(pipe, completed_buffer);
+            break;
+        case RX_WORK_DDR:
+        default:
+            rx_work_to_ddr(pipe, completed_buffer, buffer_time);
+            break;
+        }
     }
 
     // ADC self perpetuating, reenque new tranfer on each completion
@@ -519,6 +554,8 @@ void rx_stream_started(void) {
         rx_adc[pipe].phyticks = rx_pipe[pipe].start_delay;
         rx_adc[pipe].sampling = true;
         rx_pipe[pipe].work_path = RX_WORK_DDR;
+        rx_pipe[pipe].in_gap = false;
+        rx_pipe[pipe].gap_flag_pending = false;
     }
 }
 
