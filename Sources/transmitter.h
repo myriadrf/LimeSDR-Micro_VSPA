@@ -113,6 +113,8 @@ void tx_check_axiq_status(void);
 // Rx half duplex: whether the phytime range [begin, end) overlaps a Tx transmission window, the current one (from the
 // time its START is scheduled) or the last one that ended. Rx asks for its ADC buffers in order, shortly after each ends.
 bool tx_window_overlaps(uint32_t begin, uint32_t end);
+// Whether a Tx transmission window is scheduled or in progress (its START is scheduled and it has not ended yet)
+bool tx_window_active(void);
 
 void tx_external_trigger(void);
 

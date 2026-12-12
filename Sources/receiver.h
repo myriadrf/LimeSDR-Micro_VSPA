@@ -70,6 +70,22 @@ int rx_dft_start(e_rx_channel channel, int32_t fcw);
 
 void host_submitted_rx_tcd(uint16_t lane);
 
+// Half duplex Rx gating (VSPA_HIGH_RATE build): the ADC of Rx pipe 0 stops during Tx transmission windows, so that its
+// reads do not compete with the Tx host reads for the DMA read engines.
+#ifdef VSPA_HIGH_RATE
+#define RX_TX_GATING 1
+// Restarts the ADC at phytime (or as soon as possible after) if it was stopped for a Tx window: when the window's end
+// is scheduled, and as a fallback when it has ended or Tx was reset.
+void rx_gate_open_at(uint32_t phytime);
+// Whether Rx pipe 0 samples in half duplex, between Tx windows (its ADC is not stopped for one)
+bool rx_gate_sampling(void);
+static inline void rx_gate_open(void) { rx_gate_open_at(phytime_now()); }
+#else
+#define RX_TX_GATING 0
+static inline void rx_gate_open_at(uint32_t phytime) { (void)phytime; }
+static inline void rx_gate_open(void) {}
+#endif
+
 void rx_pipe_process(uint16_t pipe);
 
 #endif /* IQMOS_RX_H_ */

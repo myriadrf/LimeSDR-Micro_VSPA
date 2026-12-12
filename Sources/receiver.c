@@ -38,6 +38,8 @@
 // How far in the future sampling restart is scheduled, doubled on each failed attempt
 #define RX_RESYNC_LEAD_TICKS 1024
 #define RX_RESYNC_MAX_ATTEMPTS 6
+// Lead of the restart after a Tx window (half duplex gating), doubled on each failed attempt too
+#define RX_GATE_LEAD_TICKS 512
 
 #define RX_DFT_SIZE ADC_XFER_SAMPLE_COUNT // samples
 #define RX_DFT_BUFFER_COUNT (RX_DFT_SIZE / ADC_XFER_SAMPLE_COUNT)
@@ -165,7 +167,32 @@ static __noinline void rx_wip_tcd_discontinuity(uint16_t pipe, uint32_t flags) {
     rx_wip_tcd_close(pipe, flags);
 }
 
+#if RX_TX_GATING
+// Rx gating during Tx windows (half duplex in the VSPA_HIGH_RATE build). Above 122.88 MS/s the Tx host reads need
+// several multi-burst DMA channels, and the round robin of the three DMA read engines then starves the ADC (AXIQ
+// overruns). So the ADC stops for each Tx window: when the ADC buffer being filled overlaps the window (or the one that
+// completed does, if the window was scheduled late), its DMA is aborted and its FIFO disabled. Sampling restarts as
+// after an overrun (rx_restart()), with rx_allowed raised at the window's end, scheduled as soon as the END is known
+// (dac_schedule_end()), which keeps the timestamps exact. The gap is the window rounded out to whole ADC buffers plus
+// the restart's lead, about 512 samples more than the burst at 153.6 MS/s. While the ADC samples, the Tx host reads go
+// one at a time (tx_ddr_pick_channel()).
+// Lowering rx_allowed alone does not do: with the FIFO enabled, the ADC DMA then keeps completing buffers, faster than
+// the sample rate and without samples in them.
+static bool rx_gated; // the ADC of pipe 0 is stopped for a Tx window
+
+// Host-readable in DMEM (address in the .map)
+struct RxGateStats {
+    uint32_t stops; // ADC stopped for a Tx window
+    uint32_t restarts; // ADC restarted after one
+} rx_gate_stats;
+#else
+static const bool rx_gated = false;
+#endif
+
 static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
+#if RX_TX_GATING
+    rx_gated = false;
+#endif
     afe_pipe_reset(&adc->afe);
     adc->phyticks = 0;
     adc->sampling = false;
@@ -311,7 +338,9 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
 
 // Restarts sampling at a known phytime to reestablish samples timing. Samples that are still in the
 // ADC path are dropped, already sent to DDR remain valid, as they were all received before the overrun.
-static void rx_resync(uint16_t pipe) {
+// @param gate restart after a Tx window (half duplex gating), not after a loss
+// @param not_before earliest phytime of the restart
+static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
     TRACE_START_DURATION(t1);
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
@@ -329,7 +358,9 @@ static void rx_resync(uint16_t pipe) {
     const uint32_t expected_phytime = stream_origin_phyticks + (uint32_t)phyticks;
 
     uint32_t start_phytime;
-    uint32_t lead = RX_RESYNC_LEAD_TICKS;
+    // A restart after a Tx window follows a stopped ADC, there is nothing to resynchronise: only the comparator write
+    // has to land in time.
+    uint32_t lead = gate ? RX_GATE_LEAD_TICKS : RX_RESYNC_LEAD_TICKS;
     for (uint16_t attempt = 0;; ++attempt, lead <<= 1) {
         rx_adc_pipe_reset(adc);
         // The reset ends with rx_allowed going low, by a phytimer DMA write that may still be pending. Enabling the FIFO
@@ -346,8 +377,15 @@ static void rx_resync(uint16_t pipe) {
             break;
         }
 
+        uint32_t earliest = phytime_now() + lead;
+#if RX_TX_GATING
+        if ((int32_t)(not_before - earliest) > 0)
+            earliest = not_before;
+#else
+        (void)not_before;
+#endif
         const uint32_t start_offset =
-            (((phytime_now() + lead - stream_origin_phyticks - start_delay) + align_mask) & ~align_mask) + start_delay;
+            (((earliest - stream_origin_phyticks - start_delay) + align_mask) & ~align_mask) + start_delay;
         start_phytime = stream_origin_phyticks + start_offset;
         timer_trig_schedule_async(axiq->phytimer_id, ePhyTimerComparatorOut1, start_phytime);
         timer_wait_done();
@@ -358,9 +396,12 @@ static void rx_resync(uint16_t pipe) {
 
     adc->phyticks = phyticks + (int32_t)(start_phytime - expected_phytime);
     adc->sampling = true;
-    ++rx_stats[pipe].afe_drop;
+    if (!gate)
+        ++rx_stats[pipe].afe_drop;
     TRACE_DURATION(T_ADC_AXIQ_RST, DEFAULT_THREAD_ID, t1);
 }
+
+static void rx_resync(uint16_t pipe) { rx_restart(pipe, false, RX_TX_GATING ? phytime_now() : 0); }
 
 static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_time) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
@@ -448,6 +489,24 @@ static inline bool rx_half_duplex_gap(uint16_t pipe, uint64_t buffer_time) {
     return tx_window_overlaps(begin, begin + (ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled));
 }
 
+#if RX_TX_GATING
+// Stops the ADC for the current Tx window, until rx_gate_open(). Its buffers in flight are dropped.
+// @return true if stopped
+static bool rx_gate_stop(uint16_t pipe) {
+    if (pipe != 0 || !tx_window_active())
+        return false;
+    afe_pipe_abort(&rx_adc[pipe].afe);
+    rx_gated = true;
+    ++rx_gate_stats.stops;
+    return true;
+}
+#else
+static inline bool rx_gate_stop(uint16_t pipe) {
+    (void)pipe;
+    return false;
+}
+#endif
+
 // Drops an ADC buffer in a half duplex gap. At the gap's start the host buffer being filled is completed, the samples
 // after the gap go into the next one with their own timestamp, flagged as following a gap, and the decimation filters
 // restart.
@@ -479,6 +538,8 @@ void rx_pipe_process(uint16_t pipe) {
 
     if (rx_pipe[pipe].work_path == RX_WORK_DDR && rx_half_duplex_gap(pipe, buffer_time)) {
         rx_half_duplex_drop(pipe);
+        if (rx_gate_stop(pipe))
+            return;
     } else {
         rx_pipe[pipe].in_gap = false;
         rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT);
@@ -492,6 +553,14 @@ void rx_pipe_process(uint16_t pipe) {
             rx_work_to_ddr(pipe, completed_buffer, buffer_time);
             break;
         }
+#if RX_TX_GATING
+        // The buffer being filled overlaps the Tx window: stop before it, the gap starts at its first sample
+        if (rx_pipe[pipe].work_path == RX_WORK_DDR && rx_half_duplex_gap(pipe, adc->phyticks)) {
+            rx_half_duplex_drop(pipe);
+            if (rx_gate_stop(pipe))
+                return;
+        }
+#endif
     }
 
     // ADC self perpetuating, reenque new tranfer on each completion
@@ -572,7 +641,21 @@ void rx_stream_started(void) {
     }
 }
 
+#if RX_TX_GATING
+bool rx_gate_sampling(void) { return rx_adc[0].sampling && !rx_gated && rx_pipe_cfg(0)->half_duplex; }
+
+void rx_gate_open_at(uint32_t phytime) {
+    if (!rx_gated)
+        return;
+    ++rx_gate_stats.restarts;
+    rx_restart(0, true, phytime); // clears rx_gated
+}
+#endif
+
 void rx_lane_stop(uint16_t pipe) {
+#if RX_TX_GATING
+    rx_gated = false;
+#endif
     afe_pipe_abort(&rx_adc[pipe].afe);
     rx_adc[pipe].sampling = false;
 }
@@ -609,8 +692,8 @@ void host_submitted_rx_tcd(uint16_t pipe) {
     if (!tcd_is_valid(&rx_wip_tcd[pipe]) && !tcd_fifo_isempty(&rx_hdma[pipe].tcd_table))
         rx_wip_tcd_load(pipe);
 
-    if (afe_buffers_in_flight(afe) >= MAX_DMA_ENQ)
-        return; // skip, all adc buffers busy
+    if (afe_buffers_in_flight(afe) >= MAX_DMA_ENQ || (pipe == 0 && rx_gated))
+        return; // skip, all adc buffers busy, or the ADC is stopped for a Tx window
 
     // If rx_allowed is already active, FIFO would start receiving samples at unknown time.
     if (rx_adc[pipe].sampling && (int32_t)(phytime_now() - (stream_origin_phyticks + rx_pipe[pipe].start_delay)) >= 0)

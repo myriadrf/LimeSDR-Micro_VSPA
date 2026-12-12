@@ -19,6 +19,7 @@
 #include "phytimer.h"
 #include "proxy_data.h"
 #include "tdd.h"
+#include "receiver.h"
 
 #define TX_DAC_FIFO_BEAT_COUNT 16
 #define dac_axi_fifo_addr (0x4400B000) // + 0x1000 - TX_DAC_FIFO_BEAT_COUNT * 16) // axi_DAC_FIFO_addr
@@ -99,6 +100,10 @@ static inline void tx_window_record(const dac_pipeline_t *dac, uint32_t end) {
     tx_last_window.end = end;
 }
 
+#if RX_TX_GATING
+bool tx_window_active(void) { return tx_dac[0].in_progress; }
+#endif
+
 bool tx_window_overlaps(uint32_t begin, uint32_t end) {
     const dac_pipeline_t *const dac = &tx_dac[0];
     if ((int32_t)(begin - tx_last_window.end) < 0 && (int32_t)(end - tx_last_window.begin) > 0)
@@ -160,6 +165,17 @@ static inline int16_t tx_ddr_pick_channel(const tx_ddr_pipeline_t *tx) {
     const uint8_t count = tx_ddr_channel_count(tx);
     if (count == 1)
         return tx_ddr_channel_in_flight(&tx->channels[0]) < MAX_DMA_ENQ ? 0 : -1;
+#if RX_TX_GATING
+    // While the ADC samples between Tx windows, reads go one at a time as on a single channel: more parallel reads
+    // starve the ADC (Rx gating in receiver.c). In steady TDD the reads happen within the windows, as the ring is full again
+    // with the next burst's samples by the time a window ends; this limits the first fill and late host submissions.
+    if (rx_gate_sampling()) {
+        for (uint8_t c = 1; c < count; ++c)
+            if (tx_ddr_channel_in_flight(&tx->channels[c]) > 0)
+                return -1;
+        return tx_ddr_channel_in_flight(&tx->channels[0]) < MAX_DMA_ENQ ? 0 : -1;
+    }
+#endif
     uint8_t c = tx->next_channel;
     for (uint8_t i = 0; i < count; ++i, c = c + 1 == count ? 0 : c + 1)
         if (tx_ddr_channel_in_flight(&tx->channels[c]) < MAX_DMA_ENQ)
@@ -214,6 +230,7 @@ static void tx_dac_reset(dac_pipeline_t *dac) {
     dac->force_start = false;
     memset16(dac->meta, 0, sizeof(dac->meta));
     tx_last_window.begin = tx_last_window.end = 0;
+    rx_gate_open(); // a Tx reset must not leave Rx stopped
 }
 
 static void tx_host_dma_reset(uint16_t pipe) {
@@ -419,6 +436,7 @@ static inline void dac_schedule_end(dac_pipeline_t *pipe, const tx_meta_t *dac_m
     } else
         tx_tdd_schedule_end(&tx_tdd, dac_off_phytime, dac_off_phytime);
     pipe->end_scheduled = true;
+    rx_gate_open_at(dac_off_phytime); // Rx samples again from the window's end
 
     // current transmission window is active, and phytimers might be scheduled to trigger it's end.
     // Cannot schedule next window start, while the timers are still pending and
@@ -770,6 +788,7 @@ static inline void tx_handle_dac_underrun(void) {
     if (dac->in_progress)
         tx_window_record(dac, phytime_now());
     dac->in_progress = false;
+    rx_gate_open();
     dac->end_scheduled = false;
     dac->end_deferred = false;
     dac->force_start = true;
@@ -905,6 +924,7 @@ void tx_check_axiq_status(void) {
 static void tx_window_closed(dac_pipeline_t *dac) {
     tx_window_record(dac, dac->end_scheduled ? dac->end_go_phytime : phytime_now());
     dac->in_progress = false;
+    rx_gate_open(); // before the next START is scheduled below
     dac->end_scheduled = false;
     dac->end_deferred = false;
     afe_pipeline_t *const axiq = &dac->afe;
