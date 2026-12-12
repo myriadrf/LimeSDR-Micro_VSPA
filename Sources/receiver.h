@@ -30,6 +30,9 @@ typedef struct RxDDR_lane {
     // Decimated samples stay on the timestamp grid, and timestamp 0 is the stream origin.
     uint32_t start_delay;
     rx_work_path_t work_path;
+    // The end of the TCD being filled is marked on a DDR write in flight (its last one, or it was ended early by a
+    // discontinuity): it is completed when that write completes, before the next TCD is loaded.
+    bool finish_pending;
 } rx_pipeline_t;
 
 typedef struct ADC_lane {
