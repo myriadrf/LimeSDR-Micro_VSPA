@@ -164,7 +164,7 @@ void HandleCommand(uint64_t msg64, int16_t mbox) {
         break;
     }
     case MBOX_OPC_SINGLE_TONE_TX: {
-        const uint8_t lane = msg_lsb & 0xFF;
+        const uint8_t lane = 0;// msg_lsb & 0xFF;
         const bool enable = msg_lsb & (1 << 16);
         msg64 = (MAKEDWORD(0, tx_tone_enable(lane, enable)));
         break;
@@ -192,12 +192,14 @@ void HandleCommand(uint64_t msg64, int16_t mbox) {
         msg64 = (MAKEDWORD(0, lime_Result_Success));
         break;
     }
+#if TRACE_ENABLED
     case MBOX_OPC_TRACE_RESET: {
         l1_trace_clear();
         TRACE_EVENT(T_TRACE_PUSH, DEFAULT_THREAD_ID, 0);
         msg64 = (MAKEDWORD(0, lime_Result_Success));
         break;
     }
+#endif
     case MBOX_OPC_PROXY_OFFSET: {
         msg64 = (MAKEDWORD(0, proxy_set_address(msg_lsb)));
         break;
