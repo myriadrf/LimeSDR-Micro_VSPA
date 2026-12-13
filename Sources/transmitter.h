@@ -22,7 +22,11 @@ typedef enum {
 typedef struct TxBufferMetaData {
     uint32_t phytime;
     uint32_t flags;
-    uint16_t samples; // DDR buffer: samples the host provided, the rest of the buffer is zero padding
+    // DDR buffer: samples the host provided, the rest of the buffer is zero padding.
+    // DAC buffer: end of the span the DMA transfers (index past its last sample), DAC_XFER_SAMPLE_COUNT except in a
+    // burst's last buffer
+    uint16_t samples;
+    uint16_t first; // DAC buffer: first sample the DMA transfers, non-zero when a late START skips the buffer's beginning
 } tx_meta_t;
 
 extern axiq_config_t tx_axiq_configs[TX_PIPE_COUNT];
@@ -64,9 +68,10 @@ typedef struct TxDDR_lane {
     uint8_t cpl_slot; // ring slot of the next DDR read to complete (count_dmac_complete mod ring_len)
     uint8_t consumed_slot; // ring slot of the oldest ready buffer (buffers_consumed mod ring_len)
     uint8_t ring_len; // slots in use, TX_DDR_RING or less when the interpolator takes slots as its work memory
-    // DAC buffers still to interpolate from zero input at a burst's end, to output the samples held in the interpolator's
-    // filter history. While non-zero, the burst's last DDR buffer stays the current ready buffer, zeroed as their input.
-    uint8_t flush_remaining;
+    // Interpolated outputs the burst still needs from its last DDR buffer: its samples' outputs plus the interpolator's
+    // tail, which flushes the samples held in the filters' history. Non-zero from that buffer's first DAC buffer until its
+    // last; while the outputs go on past the buffer's input, the buffer stays the current ready buffer, zeroed as input.
+    uint32_t end_outputs_left;
 } tx_ddr_pipeline_t;
 
 static inline uint8_t tx_ddr_next_slot(const tx_ddr_pipeline_t *tx, uint8_t slot) {
@@ -77,7 +82,8 @@ typedef struct DAC_lane {
     afe_pipeline_t afe;
     tx_meta_t meta[2];
     uint16_t channel;
-    uint32_t expected_end_phytime; // needed for terminating transmissions without timestamps
+    uint16_t tick_shift; // the channel's clock_divider_disabled, set at reset: a phytimer tick lasts 2^tick_shift DAC samples
+    uint32_t next_phytime; // transmission without timestamps: phytime (from the stream origin) of its next DAC buffer
     uint32_t start_phytime; // phytime of the current transmission window's START
     uint32_t end_go_phytime; // phytime of the GO_1 event that closes the current transmission window
     bool end_scheduled;
