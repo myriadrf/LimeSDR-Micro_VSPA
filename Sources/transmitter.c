@@ -41,6 +41,7 @@ static int16_t tx_format_gain_log2[TX_PIPE_COUNT];
 
 static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 #define TX_LATE_TCD_DROP_MAX 64 // late TCDs dropped per call, bounds the time spent away from the main loop
+#define TX_LATE_DAC_DROP_MAX 32 // late START DAC buffers dropped per ddr_to_dac_work() call, bounds it the same way
 
 // in VCPU DMEM: the IPPU DMEM holds the ADC buffers and the DDR read ring
 // When the interpolator needs work memory (more than one kernel stage, x8 and up), the ring's last TX_DDR_RING_INT_SLOTS
@@ -480,13 +481,14 @@ static inline bool dac_late_start(dac_pipeline_t *pipe, tx_meta_t *dac_meta, uin
     return true;
 }
 
-static inline void dac_enq_pending_buffer(dac_pipeline_t *pipe) {
+// @return false if the buffer was a START too late to transmit and was dropped, nothing was enqueued
+static inline bool dac_enq_pending_buffer(dac_pipeline_t *pipe) {
     tx_meta_t *const dac_meta = dac_next_enq_meta(pipe);
     afe_pipeline_t *const afe = &pipe->afe;
     const bool has_timestamp = dac_meta->flags & IQSTREAM_HAS_TIMESTAMP;
     if (dac_meta->flags & IQSTREAM_TRX_START || pipe->force_start) {
         if (pipe->in_progress)
-            return; // can't schedule new start while previous transmission did not reach end.
+            return true; // can't schedule new start while previous transmission did not reach end.
         uint32_t tx_start_phytime;
         if (has_timestamp) {
             const uint32_t now = phytime_now();
@@ -506,7 +508,7 @@ static inline void dac_enq_pending_buffer(dac_pipeline_t *pipe) {
                     // enqueued with no DAC start scheduled and wait for ever (Tx stall). Start the burst at its first buffer
                     // that is still in time instead, as the underrun recovery does.
                     pipe->force_start = true;
-                    return;
+                    return false;
                 }
             }
         } else { // transmit immediately
@@ -545,6 +547,7 @@ static inline void dac_enq_pending_buffer(dac_pipeline_t *pipe) {
     }
     const uint32_t dac_dma_flags = dac_meta->flags & IQSTREAM_TRX_END ? DMAC_FIFO_RESET : 0;
     dac_enque(pipe, afe_next_enq_buffer(afe), dac_meta->first, dac_meta->samples, dac_dma_flags);
+    return true;
 }
 
 // Interpolated outputs a burst's last DDR buffer has to produce, counted from its first: the outputs of its samples, then
@@ -558,7 +561,9 @@ static inline uint32_t tx_interpolation_end_outputs(uint16_t exponent, uint16_t 
 }
 #endif
 
-static void ddr_to_dac_work(uint16_t pipe) {
+// Makes the next DAC buffer from the DDR ring and enqueues it.
+// @return false if it was a late START and was dropped
+static bool ddr_to_dac_buffer(uint16_t pipe) {
     TRACE_START_DURATION(t1);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     dac_pipeline_t *const dac = &tx_dac[pipe];
@@ -627,7 +632,18 @@ static void ddr_to_dac_work(uint16_t pipe) {
     }
     TRACE_COUNTER(CNT_DAC_PHYTIME_ADVANCE, dac_meta->phytime + stream_origin_phyticks - phytime_now());
     ++afe->buffers_prepared;
-    dac_enq_pending_buffer(dac);
+    return dac_enq_pending_buffer(dac);
+}
+
+// Moves the next DDR buffer's samples to the DAC. A late START (after an underrun, or a late burst) is dropped and leaves
+// the DAC with nothing in flight, so no DAC completion follows. With interpolation the DDR buffer is not consumed yet
+// either, so no new DDR read is enqueued whose completion would come back here: keep going with the next DAC buffer
+// until one is in time.
+static void ddr_to_dac_work(uint16_t pipe) {
+    ddr_pipeline_t *const ddr = &tx_ddr[pipe].ddr;
+    uint16_t dropped = 0;
+    while (!ddr_to_dac_buffer(pipe) && ++dropped < TX_LATE_DAC_DROP_MAX && ddr_tx_buffers_ready(ddr) > 0)
+        ;
 }
 
 static void dac_generate_tone_work(uint16_t pipe, cfixed16_t *buf) {
@@ -967,7 +983,8 @@ static inline void tx_check_window_end(void) {
 
 void tx_check_axiq_status(void) {
     tx_check_window_end();
-    // TODO: interpolation path after underruns somehow end up with ddr buffers ready, but no events to trigger work
+    // Safety net: DDR buffers ready but the DAC idle has no event left to move them on. ddr_to_dac_work() keeps going after
+    // a dropped late START, but gives up after TX_LATE_DAC_DROP_MAX of them.
     if (ddr_tx_buffers_ready(&tx_ddr[0].ddr) && !afe_dac_buffers_in_use(&tx_dac[0].afe))
         ddr_to_dac_work(0);
 
