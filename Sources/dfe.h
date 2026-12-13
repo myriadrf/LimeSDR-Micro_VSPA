@@ -27,18 +27,24 @@ void qec_init(void);
 // copied into this line aligned work config before each call. Also gives the kernel a consistent snapshot of them.
 extern structTXIQCompParams qec_work_params _VSPA_VECTOR_ALIGN;
 
-static inline structTXIQCompParams *qec_load(const vspa_qec_params_t *params) {
-    qec_work_params = *(const structTXIQCompParams *)params;
-    return &qec_work_params;
-}
+// Copies params into qec_work_params with all of them multiplied by 2^gain_log2, which scales the kernel's output by the
+// same gain: the sample format conversion (12-bit samples <-> 16-bit full scale) rides on the QEC pass. txiqcomp computes
+// in single precision and rounds and saturates only on output, so this is the same as scaling its output, with one
+// rounding less.
+structTXIQCompParams *qec_load(const vspa_qec_params_t *params, int16_t gain_log2);
 
 // @param channel the channel streamed by the pipe whose samples are corrected
-static inline void rx_qec_correction(uint16_t channel, cfixed16_t *dataOut, const cfixed16_t *dataIn, uint16_t dmem_lines_count) {
-    txiqcomp((vspa_complex_fixed16 *)dataIn, (vspa_complex_fixed16 *)dataOut, qec_load(&rx_qec_params[channel]), dmem_lines_count);
+// @param gain_log2 output gain, power of 2 exponent
+static inline void rx_qec_correction(uint16_t channel, cfixed16_t *dataOut, const cfixed16_t *dataIn, uint16_t dmem_lines_count,
+                                     int16_t gain_log2) {
+    txiqcomp((vspa_complex_fixed16 *)dataIn, (vspa_complex_fixed16 *)dataOut, qec_load(&rx_qec_params[channel], gain_log2),
+             dmem_lines_count);
 }
 
-static inline void tx_qec_correction(uint16_t channel, cfixed16_t *dataOut, const cfixed16_t *dataIn, uint16_t dmem_lines_count) {
-    txiqcomp((vspa_complex_fixed16 *)dataIn, (vspa_complex_fixed16 *)dataOut, qec_load(&tx_qec_params[channel]), dmem_lines_count);
+static inline void tx_qec_correction(uint16_t channel, cfixed16_t *dataOut, const cfixed16_t *dataIn, uint16_t dmem_lines_count,
+                                     int16_t gain_log2) {
+    txiqcomp((vspa_complex_fixed16 *)dataIn, (vspa_complex_fixed16 *)dataOut, qec_load(&tx_qec_params[channel], gain_log2),
+             dmem_lines_count);
 }
 
 #endif /* DFE_H_ */

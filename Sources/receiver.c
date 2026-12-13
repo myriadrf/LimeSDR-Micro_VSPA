@@ -55,8 +55,8 @@ static nco_correlator_t hann_terms[NCO_HANN_TERMS];
 cfloat32_t hann_sum;
 
 extern uint32_t stream_origin_phyticks;
-static float
-    downscalefactor[RX_PIPE_COUNT]; // when user sample format is 12bit fullscale, downscale from ADC 16bit fullscale to 12bit
+// QEC output gain, power of 2 exponent: when user sample format is 12bit fullscale, downscale from ADC 16bit fullscale
+static int16_t rx_format_gain_log2[RX_PIPE_COUNT];
 
 cfixed16_t adc_buffer[RX_PIPE_COUNT][MAX_DMA_ENQ * ADC_XFER_SAMPLE_COUNT] __attribute__((section(".bss.ippu"))) _VSPA_VECTOR_ALIGN;
 cfixed16_t ddr_write_buffer[RX_PIPE_COUNT][MAX_DMA_ENQ * DDR_XFER_SAMPLE_COUNT] DMEM_LINES;
@@ -246,9 +246,9 @@ int rx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
     if (pipe >= RX_PIPE_COUNT)
         return lime_Result_InvalidValue;
     if (format == IQ_SAMPLE_FORMAT_I12)
-        downscalefactor[pipe] = 0.0625f;
+        rx_format_gain_log2[pipe] = -4;
     else
-        downscalefactor[pipe] = 1.0f;
+        rx_format_gain_log2[pipe] = 0;
     return lime_Result_Success;
 }
 
@@ -403,7 +403,8 @@ static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
 
 static void rx_resync(uint16_t pipe) { rx_restart(pipe, false, RX_TX_GATING ? phytime_now() : 0); }
 
-static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_time) {
+// @param buffer ADC buffer, not QEC corrected yet
+static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint64_t buffer_time) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     cfixed16_t *const dest = ddr_next_enq_buffer(ddr);
@@ -414,24 +415,22 @@ static void rx_work_to_ddr(uint16_t pipe, cfixed16_t *buffer, uint64_t buffer_ti
     decimation_pipeline_t *const dec = &dec_pipe[pipe];
     const uint16_t exponent = cfg->oversample_exponent;
 
-    cfixed16_t *buffer_to_scale;
+    // QEC also scales to the sample format: before decimation in place, otherwise straight into the DDR buffer
     if (exponent) {
-        // in place processing
+        rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
         decimate_work(dec, exponent, dest + dec->samples_produced, buffer, ADC_XFER_SAMPLE_COUNT);
-        buffer_to_scale = dest;
     } else {
+        rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
         dec->samples_produced = DDR_XFER_SAMPLE_COUNT;
-        buffer_to_scale = buffer;
     }
     const bool output_ready = dec->samples_produced >= DDR_XFER_SAMPLE_COUNT;
 #else
     const uint16_t exponent = 0;
-    cfixed16_t *const buffer_to_scale = buffer;
+    rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
     const bool output_ready = true;
 #endif
 
     if (output_ready) {
-        rhf_rhf_rsp_vMultiSclr_asm(dest, buffer_to_scale, &downscalefactor[pipe], DDR_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES);
         if (dmac_is_complete(1 << ddr->dma_channel))
             rx_ddr_dma_complete(pipe);
         // The output buffer ends with the response to this ADC buffer's last samples. Timed from its end, as with two
@@ -542,15 +541,14 @@ void rx_pipe_process(uint16_t pipe) {
             return;
     } else {
         rx_pipe[pipe].in_gap = false;
-        rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT);
-
         switch (rx_pipe[pipe].work_path) {
         case RX_WORK_DFT:
+            rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT, 0);
             rx_work_to_dft(pipe, completed_buffer);
             break;
         case RX_WORK_DDR:
         default:
-            rx_work_to_ddr(pipe, completed_buffer, buffer_time);
+            rx_work_to_ddr(pipe, adc->channel, completed_buffer, buffer_time);
             break;
         }
 #if RX_TX_GATING

@@ -54,7 +54,7 @@ typedef struct {
 // IQ imbalance and DC offset correction of a channel, VSPA_CHANNEL_RX/TX_QEC_ARRAY, indexed by e_rx_channel for Rx and
 // Tx channel for Tx. Written by host, used by the vspa-lib txiqcomp kernel on every buffer of whichever pipe streams the
 // channel; its first 24 bytes are the kernel's structTXIQCompParams, copied to a DMEM line aligned work config before
-// each use. Changes take effect on the next buffer, which may see a partially written update.
+// each use, multiplied by the 12-bit sample format's scale on stream data (not on Rx DFT or Tx tone). Changes take effect on the next buffer, which may see a partially written update.
 //   i' = dc_offset_i + i * ftaps[2]
 //   q' = dc_offset_q + q * ftaps[3] + i * ftaps[1]
 // Passthrough: dc_offset 0, ftaps {0, 0, 1, 1}.

@@ -36,7 +36,8 @@
 #define DDR_XFER_SIZE_BYTES (DDR_XFER_SAMPLE_COUNT * 4)
 
 extern uint32_t stream_origin_phyticks;
-float upscalefactor[TX_PIPE_COUNT]; // when user sample format is only 12bit full scale, upscale to 16bits full scale
+// QEC output gain, power of 2 exponent: when user sample format is only 12bit full scale, upscale to 16bits full scale
+static int16_t tx_format_gain_log2[TX_PIPE_COUNT];
 
 static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 #define TX_LATE_TCD_DROP_MAX 64 // late TCDs dropped per call, bounds the time spent away from the main loop
@@ -615,8 +616,7 @@ static void ddr_to_dac_work(uint16_t pipe) {
         if (ddr_meta->flags & IQSTREAM_TRX_END)
             dac_meta->samples = dac_round_up_granule(ddr_meta->samples); // transmit no padding past the burst's end
     }
-    tx_qec_correction(dac->channel, dac_dest, qec_src, DAC_DMEM_LINES_COUNT);
-    rhf_rhf_rsp_vMultiSclr_asm(dac_dest, dac_dest, &upscalefactor[pipe], DAC_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES);
+    tx_qec_correction(dac->channel, dac_dest, qec_src, DAC_DMEM_LINES_COUNT, tx_format_gain_log2[pipe]);
     TRACE_DURATION(T_TX_WORK, DEFAULT_THREAD_ID, t1);
     if (consumed) {
         ++tx->ddr.buffers_consumed;
@@ -635,7 +635,7 @@ static void dac_generate_tone_work(uint16_t pipe, cfixed16_t *buf) {
                         tx_tone_state[pipe].fcw >> tx_pipe_exponent(pipe) // adjust fcw to host side expected sample rate
                         ,
                         tx_tone_state[pipe].amplitude, &tx_tone_state[pipe].phase);
-    tx_qec_correction(tx_dac[pipe].channel, buf, buf, DAC_DMEM_LINES_COUNT);
+    tx_qec_correction(tx_dac[pipe].channel, buf, buf, DAC_DMEM_LINES_COUNT, 0);
     dac_enque(&tx_dac[pipe], buf, 0, DAC_XFER_SAMPLE_COUNT, 0);
 }
 
@@ -819,9 +819,9 @@ int tx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
     if (pipe >= TX_PIPE_COUNT)
         return lime_Result_InvalidValue;
     if (format == IQ_SAMPLE_FORMAT_I12)
-        upscalefactor[pipe] = 16.0f;
+        tx_format_gain_log2[pipe] = 4;
     else
-        upscalefactor[pipe] = 1.0f;
+        tx_format_gain_log2[pipe] = 0;
     return lime_Result_Success;
 }
 
