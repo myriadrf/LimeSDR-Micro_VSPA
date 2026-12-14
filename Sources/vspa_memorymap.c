@@ -14,6 +14,7 @@ extern struct PipeStats tx_stats;
 extern struct VSPA_Stats vspa_core_stats;
 extern struct phytimer_ctrl_m4 m4_phytime_args;
 extern tx_tdd_config_t tx_tdd;
+extern uint32_t stream_origin_phyticks;
 
 const fw_config_t fw_info = {
     .rx_pipe_count = RX_PIPE_COUNT,
@@ -49,5 +50,6 @@ const vspa_feature_t features_map[] __attribute__((section(".mmap_entry"))) = {
     { VSPA_CHANNEL_TX_QEC_ARRAY, (uint32_t)&tx_qec_params },
     { VSPA_CHANNEL_RX_CONFIG_ARRAY, (uint32_t)&rx_channel_cfg },
     { VSPA_CHANNEL_TX_CONFIG_ARRAY, (uint32_t)&tx_channel_cfg },
+    { VSPA_MMAP_STREAM_ORIGIN, (uint32_t)&stream_origin_phyticks },
     { VSPA_MMAP_NONE, 0 }
 };
