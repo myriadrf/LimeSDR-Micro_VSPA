@@ -5,6 +5,7 @@
 #define LIME_VSPA_AFE_PIPELINE_H
 
 #include "vcpu.h"
+#include "fw_config.h"
 
 #include "vspa_iqstream.h"
 #include "dma_common.h"
@@ -17,6 +18,12 @@
 #include <stdbool.h>
 
 #define AXIQ_XFER_SAMPLES_COUNT 512
+// ADC transfer size: one 12-bit packing block (24 DMEM lines) in the packed Rx build
+#if RX_PACK12
+#define ADC_XFER_SAMPLES_COUNT 768
+#else
+#define ADC_XFER_SAMPLES_COUNT AXIQ_XFER_SAMPLES_COUNT
+#endif
 
 #define RO0_AXI_FIFO_ADDR 0x44001000
 #define RO1_AXI_FIFO_ADDR 0x44002000

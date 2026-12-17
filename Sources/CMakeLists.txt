@@ -65,3 +65,17 @@ target_link_libraries(limesdr-micro-iqplayer-hr PUBLIC
     vspa-sdk
 )
 set_target_properties(limesdr-micro-iqplayer-hr PROPERTIES LINK_DEPENDS ${LA9310_LINKER_SCRIPT})
+
+# High rate build with two Rx pipes, Rx samples packed to 12 bits for the host, Rx only (fw_config.h, VSPA_RX_PACK12)
+add_executable(limesdr-micro-iqplayer-hr2rx
+    ${COMMON_IQPLAYER_SOURCE}
+)
+target_compile_definitions(limesdr-micro-iqplayer-hr2rx PRIVATE VSPA_HIGH_RATE VSPA_RX_PACK12)
+target_link_options(limesdr-micro-iqplayer-hr2rx PUBLIC ${COMMON_LINK_OPTIONS}
+    LINKER:-Map,${EXECUTABLE_OUTPUT_PATH}/limesdr-micro-iqplayer-hr2rx.map
+)
+target_link_libraries(limesdr-micro-iqplayer-hr2rx PUBLIC
+    vspa-kernel
+    vspa-sdk
+)
+set_target_properties(limesdr-micro-iqplayer-hr2rx PROPERTIES LINK_DEPENDS ${LA9310_LINKER_SCRIPT})

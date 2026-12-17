@@ -16,7 +16,17 @@
 #endif
 
 #define RX_CHANNEL_COUNT 4
+// VSPA_RX_PACK12 (limesdr-micro-iqplayer-hr2rx, on top of VSPA_HIGH_RATE): two Rx pipes whose samples go to the host
+// packed to 12 bits (comp16_12b, 3 bytes per IQ pair), for 2 Rx channels at rates whose 16-bit samples exceed the PCIe
+// link (~900 MB/s, 2 x 112 MS/s). An ADC transfer is one compression block, 768 samples. Rx only: the DAC buffers
+// (tone generator) take the Tx DDR ring's memory, so the build can't stream Tx.
+#ifdef VSPA_RX_PACK12
+#define RX_PIPE_COUNT 2
+#define RX_PACK12 1
+#else
 #define RX_PIPE_COUNT 1
+#define RX_PACK12 0
+#endif
 
 #define TX_CHANNEL_COUNT 1
 #define TX_PIPE_COUNT 1

@@ -39,7 +39,11 @@ extern vspa_dma_hif_t tx_hdma[TX_PIPE_COUNT];
 // the oai branch: at most MAX_DMA_ENQ reads are in flight on the DMA channel, the rest of the ring is read ahead as
 // reads complete and refilled in the gap before the next burst. 6 is not a power of 2 and 2^32 is not a multiple of 6,
 // so the ring slots are kept separately (enq_slot/cpl_slot/consumed_slot, as in Lukas's ring); the counters only count.
+#if RX_PACK12
+#define TX_DDR_RING 2 // the packed Rx build can't stream Tx: the ring's memory holds the DAC buffers (transmitter.c)
+#else
 #define TX_DDR_RING 6
+#endif
 
 // Host DDR reads go to up to TX_DDR_MAX_CHANNELS DMA channels (vspa_channel_config_t::tx_ddr_extra_channels, as far as
 // the build has them, fw_config.h), DDR_RD_DMA_CHANNEL_1 and the next ones, each with at most MAX_DMA_ENQ reads queued.

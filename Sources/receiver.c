@@ -18,22 +18,41 @@
 #if MAX_DECIMATION_EXPONENT > 0
 #include "decimation/decimation.h"
 #else
-#define DEC_INPUT_COUNT AXIQ_XFER_SAMPLES_COUNT // no decimation in this build
+#define DEC_INPUT_COUNT ADC_XFER_SAMPLES_COUNT // no decimation in this build
 #endif
 
 #include "ditfft.h"
+#if RX_PACK12
+#include "compression16_12b.h"
+#endif
 
 #include "opstatus.h"
 
-#define ADC_XFER_SAMPLE_COUNT AXIQ_XFER_SAMPLES_COUNT
+#define ADC_XFER_SAMPLE_COUNT ADC_XFER_SAMPLES_COUNT
 #if ADC_XFER_SAMPLE_COUNT != DEC_INPUT_COUNT
 #error "decimation cascades are sized for a different ADC transfer size"
 #endif
 #define ADC_XFER_SIZE_BYTES (ADC_XFER_SAMPLE_COUNT * 4)
 #define ADC_DMEM_LINES_COUNT (ADC_XFER_SIZE_BYTES / 128)
 
-#define DDR_XFER_SAMPLE_COUNT AXIQ_XFER_SAMPLES_COUNT
+// samples in a DDR transfer, and its size: 4 bytes per sample, 3 when packed to 12 bits
+#define DDR_XFER_SAMPLE_COUNT ADC_XFER_SAMPLE_COUNT
+#if RX_PACK12
+#if MAX_DECIMATION_EXPONENT > 0
+#error "12-bit packed Rx has no decimation"
+#endif
+#if ADC_XFER_SAMPLE_COUNT * 4 != COMP16_12BIT_BLOCK_SIZE
+#error "an ADC transfer must be one 12-bit packing block"
+#endif
+#define DDR_XFER_SIZE_BYTES (DDR_XFER_SAMPLE_COUNT * 3)
+#define DDR_WRITE_DMA_FLAGS DMAC_WR // comp16_12b outputs 2's complement already
+#else
 #define DDR_XFER_SIZE_BYTES (DDR_XFER_SAMPLE_COUNT * 4)
+#define DDR_WRITE_DMA_FLAGS DMAC_WRC
+#endif
+#if DDR_XFER_SIZE_BYTES > DDR_XFER_SAMPLES_COUNT * 4
+#error "Rx DDR buffer stride too small"
+#endif
 
 // How far in the future sampling restart is scheduled, doubled on each failed attempt
 #define RX_RESYNC_LEAD_TICKS 1024
@@ -59,7 +78,7 @@ extern uint32_t stream_origin_phyticks;
 static int16_t rx_format_gain_log2[RX_PIPE_COUNT];
 
 cfixed16_t adc_buffer[RX_PIPE_COUNT][MAX_DMA_ENQ * ADC_XFER_SAMPLE_COUNT] __attribute__((section(".bss.ippu"))) _VSPA_VECTOR_ALIGN;
-cfixed16_t ddr_write_buffer[RX_PIPE_COUNT][MAX_DMA_ENQ * DDR_XFER_SAMPLE_COUNT] DMEM_LINES;
+cfixed16_t ddr_write_buffer[RX_PIPE_COUNT][MAX_DMA_ENQ * DDR_XFER_SAMPLES_COUNT] DMEM_LINES;
 
 // Decimation filter state
 
@@ -265,7 +284,7 @@ static inline void initial_adc_enq(afe_pipeline_t *afe) {
     TRACE_DMA_BEGIN(afe_dma_channel(afe), afe->count_dmac_enque & 1);
     // ++rx_stats[pipe].afe_enq;
     ++afe->count_dmac_enque;
-    dmac_enable_v_c(dma_ctrl, VCPU_ADDR_FOR_DMA(&afe->base_buffer[AXIQ_XFER_SAMPLES_COUNT]));
+    dmac_enable_v_c(dma_ctrl, VCPU_ADDR_FOR_DMA(&afe->base_buffer[ADC_XFER_SAMPLE_COUNT]));
     // TRACE_DMA_BEGIN(axiq->dma_channel, rx_stats[pipe].afe_enq & 1);
     // ++rx_stats[pipe].afe_enq;
     ++afe->count_dmac_enque;
@@ -322,7 +341,7 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
 
     // DDR writes complete faster than ADC reads, so no need for DMAC_TRIG_VCPU
     // VCPU will be triggered only by ADC transfers to maintain consistent pacing
-    const uint32_t dma_ctrl = DMAC_WRC | ddr->dma_channel;
+    const uint32_t dma_ctrl = DDR_WRITE_DMA_FLAGS | ddr->dma_channel;
     iowr(DMA_XFR_CTRL, dma_ctrl);
     TRACE_DMA_BEGIN(ddr->dma_channel, ddr->count_dmac_enque & 1);
     ++ddr->count_dmac_enque;
@@ -424,6 +443,12 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
         dec->samples_produced = DDR_XFER_SAMPLE_COUNT;
     }
     const bool output_ready = dec->samples_produced >= DDR_XFER_SAMPLE_COUNT;
+#elif RX_PACK12
+    // 16-bit full scale QEC in place, then keep the top 12 bits of each sample (the host scales I12 itself)
+    const uint16_t exponent = 0;
+    rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, 0);
+    comp16_12b((unsigned short *)dest, (unsigned short *)buffer, 1);
+    const bool output_ready = true;
 #else
     const uint16_t exponent = 0;
     rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
@@ -474,7 +499,7 @@ static inline void adc_dma_complete(uint16_t pipe) {
     ++afe->count_dmac_complete;
     ++rx_stats[pipe].afe_compl;
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
-    adc->phyticks += (AXIQ_XFER_SAMPLES_COUNT >> cfg->clock_divider_disabled);
+    adc->phyticks += (ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled);
     TRACE_DURATION(T_ADC_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
@@ -524,7 +549,8 @@ void rx_pipe_process(uint16_t pipe) {
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
 
-    cfixed16_t *const completed_buffer = afe_next_complete_buffer(&adc->afe);
+    // ADC buffers are ADC_XFER_SAMPLE_COUNT apart, not AXIQ_XFER_SAMPLES_COUNT like the DAC ones
+    cfixed16_t *const completed_buffer = afe->base_buffer + (afe->count_dmac_complete & 0x1) * ADC_XFER_SAMPLE_COUNT;
     const uint64_t buffer_time = adc->phyticks;
 
     adc_dma_complete(pipe);

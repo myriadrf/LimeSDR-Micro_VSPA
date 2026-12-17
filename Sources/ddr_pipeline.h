@@ -10,7 +10,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "fw_config.h"
+
+// Rx DDR buffer stride, in cfixed16_t: an ADC transfer, or its 12-bit packed form (768 samples in 18 DMEM lines)
+#if RX_PACK12
+#define DDR_XFER_SAMPLES_COUNT 576
+#else
 #define DDR_XFER_SAMPLES_COUNT 512
+#endif
 
 typedef struct MetaData {
     uint64_t timestamp; // first sample's timestamp, samples count since stream start (after decimation)

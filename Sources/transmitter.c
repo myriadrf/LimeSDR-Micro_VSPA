@@ -52,12 +52,21 @@ static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 #else
 #define TX_DDR_RING_INT_SLOTS 0
 #endif
-#if TX_DDR_RING_INT_SLOTS >= TX_DDR_RING - MAX_DMA_ENQ
+#if TX_DDR_RING_INT_SLOTS >= TX_DDR_RING - MAX_DMA_ENQ && !RX_PACK12
 #error "interpolator work memory leaves too few Tx DDR ring slots"
 #endif
-cfixed16_t dac_buffer[TX_PIPE_COUNT][MAX_DMA_ENQ * DAC_XFER_SAMPLE_COUNT] DMEM_LINES;
 cfixed16_t ddr_read_buffer[TX_PIPE_COUNT][TX_DDR_RING * DDR_XFER_SAMPLE_COUNT] _VSPA_VECTOR_ALIGN
     __attribute__((section(".bss.ippu")));
+#if RX_PACK12
+// The two Rx pipes' 768-sample ADC buffers leave no DMEM for both the DAC buffers and the Tx DDR ring: the DAC buffers
+// (tone generator only) take the ring's memory, the build can't stream Tx.
+#if TX_DDR_RING * DDR_XFER_SAMPLE_COUNT < MAX_DMA_ENQ * DAC_XFER_SAMPLE_COUNT
+#error "DAC buffers don't fit the Tx DDR ring"
+#endif
+#define dac_buffer ((cfixed16_t(*)[MAX_DMA_ENQ * DAC_XFER_SAMPLE_COUNT]) ddr_read_buffer)
+#else
+cfixed16_t dac_buffer[TX_PIPE_COUNT][MAX_DMA_ENQ * DAC_XFER_SAMPLE_COUNT] DMEM_LINES;
+#endif
 
 tone_state_t tx_tone_state[TX_PIPE_COUNT] = { {
     .amplitude = 0.9,
