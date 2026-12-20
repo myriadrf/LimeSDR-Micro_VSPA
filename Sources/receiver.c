@@ -470,7 +470,11 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     }
 }
 
-static void rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
+// Returns true once the DFT is complete: the lane is stopped then, and its ADC transfer must not be enqueued again,
+// or the ADC would keep running on the DFT path after it.
+static bool rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
+    if (rx_dft.buffers_left == 0)
+        return true; // a transfer that was already in flight when the DFT completed
     const int32_t fcw = rx_dft.fcw;
     const uint32_t hann_bin_fcw = (0x80000000u / (RX_DFT_SIZE >> 1)); // frequency offset of 1 DFT bin
     nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw, &hann_terms[0]);
@@ -480,9 +484,13 @@ static void rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
     if (--rx_dft.buffers_left == 0) {
         nco_hann_combine(hann_terms, &hann_sum);
         rx_lane_stop(pipe);
-        // post result
-        iowr64(VCPU_OUT_0_MSB, MAKEDWORD(ADDR8(hann_sum), (uint32_t)lime_Result_Success));
+        // Post the result. The words are written separately: MAKEDWORD() of a variable address puts it in both halves
+        // (the host read 0x3408_3408), the LSB has to hold the status.
+        iowr(VCPU_OUT_0_MSB, ADDR8(hann_sum));
+        iowr(VCPU_OUT_0_LSB, (uint32_t)lime_Result_Success);
+        return true;
     }
+    return false;
 }
 
 static inline void adc_dma_complete(uint16_t pipe) {
@@ -570,7 +578,8 @@ void rx_pipe_process(uint16_t pipe) {
         switch (rx_pipe[pipe].work_path) {
         case RX_WORK_DFT:
             rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT, 0);
-            rx_work_to_dft(pipe, completed_buffer);
+            if (rx_work_to_dft(pipe, completed_buffer))
+                return; // lane stopped, don't enqueue the ADC again
             break;
         case RX_WORK_DDR:
         default:

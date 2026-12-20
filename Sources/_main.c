@@ -181,9 +181,10 @@ void HandleCommand(uint64_t msg64, int16_t mbox) {
         const uint32_t freq_ctrl_word = msg_lsb;
         const uint16_t channel = msg_msb & 0x3;
         const int status = rx_dft_start((e_rx_channel)channel, freq_ctrl_word);
-        if (status != lime_Result_Success)
-            msg64 = (MAKEDWORD(0, (uint32_t)status));
-        return;
+        if (status == lime_Result_Success)
+            return; // the result is posted when the DFT completes
+        msg64 = (MAKEDWORD(0, (uint32_t)status));
+        break;
     }
     case MBOX_OPC_STREAM_START: {
         const uint32_t phytime = msg_lsb;
