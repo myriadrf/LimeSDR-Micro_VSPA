@@ -69,9 +69,14 @@ static struct {
     int32_t fcw; // as requested by the host, adjusted to the ADC sample rate when acquisition starts
 } rx_dft;
 
-// Host reads the combined value of nco_hann_combine()
 static nco_correlator_t hann_terms[NCO_HANN_TERMS];
-cfloat32_t hann_sum;
+// The host reads the DFT result here. The correlators count the mixer's phase from the capture start, so the host
+// rotates sum by fcw * (the ADC sample index of start_phytime) to reference it to the PHY timer's origin instead:
+// a tone coherent with the sample clock then keeps its phase from one DFT to the next.
+struct {
+    cfloat32_t sum; // nco_hann_combine() of the correlators
+    uint32_t start_phytime; // the comparator time that starts the capture
+} dft_result;
 
 extern uint32_t stream_origin_phyticks;
 // QEC output gain, power of 2 exponent: when user sample format is 12bit fullscale, downscale from ADC 16bit fullscale
@@ -482,11 +487,11 @@ static bool rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
     nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw + hann_bin_fcw, &hann_terms[2]);
 
     if (--rx_dft.buffers_left == 0) {
-        nco_hann_combine(hann_terms, &hann_sum);
+        nco_hann_combine(hann_terms, &dft_result.sum);
         rx_lane_stop(pipe);
         // Post the result. The words are written separately: MAKEDWORD() of a variable address puts it in both halves
         // (the host read 0x3408_3408), the LSB has to hold the status.
-        iowr(VCPU_OUT_0_MSB, ADDR8(hann_sum));
+        iowr(VCPU_OUT_0_MSB, ADDR8(dft_result));
         iowr(VCPU_OUT_0_LSB, (uint32_t)lime_Result_Success);
         return true;
     }
@@ -709,7 +714,8 @@ int rx_dft_start(e_rx_channel channel, int32_t fcw) {
     initial_adc_enq(afe);
 
     // give Rx enough delay, so that Tx samples would be transmitted with updated QEC values
-    timer_trig_schedule_async(afe->config->phytimer_id, ePhyTimerComparatorOut1, phytime_now() + (2 * ADC_XFER_SAMPLE_COUNT + 128));
+    dft_result.start_phytime = phytime_now() + (2 * ADC_XFER_SAMPLE_COUNT + 128);
+    timer_trig_schedule_async(afe->config->phytimer_id, ePhyTimerComparatorOut1, dft_result.start_phytime);
 
     rx_dft.fcw >>= rx_channel_cfg[rx_dft.channel].oversample_exponent; // adjust for host side expected sample rate
     rx_dft.buffers_left = RX_DFT_BUFFER_COUNT;
