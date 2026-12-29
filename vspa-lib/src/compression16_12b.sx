@@ -188,4 +188,4 @@ LE:                                                                             
 	nop;
 	nop;
 
-_comp16_12b_end:				
+F_comp16_12b_end:				
