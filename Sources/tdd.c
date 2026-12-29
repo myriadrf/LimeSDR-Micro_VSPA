@@ -43,44 +43,42 @@ void tx_tdd_set_dac_allowed_comparator(uint16_t phytimer_id) {
     tx_timer_addrs[2] = PHY_TMR_V_ADDR(phytimer_id);
 }
 
-void tx_tdd_schedule_start(const tx_tdd_config_t *tdd, uint32_t phytime) {
+// Writes the schedule table to the comparators: dac_out at dac_phytime, pa_out at pa_phytime, rf_sw_out at rf_sw_phytime.
+// One function for both ends of the window, PRAM is short.
+static __noinline void tx_tdd_schedule(uint32_t dac_out, uint32_t dac_phytime, uint32_t pa_out, uint32_t pa_phytime,
+                                       uint32_t rf_sw_out, uint32_t rf_sw_phytime) {
     timer_wait_done();
+    // tx_timer_values[0], [3], [6] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
+    tx_timer_values[1] = dac_out;
+    tx_timer_values[2] = dac_phytime;
+    tx_timer_values[4] = pa_out;
+    tx_timer_values[5] = pa_phytime;
+    tx_timer_values[7] = rf_sw_out;
+    tx_timer_values[8] = rf_sw_phytime;
+    const uint16_t count = rf_sw_out == ePhyTimerComparatorNoChange ? 6 : 9;
+    dmac_enable(DMAC_DI32 | PHY_TMR_DMA_CHAN, count, ADDR8(tx_timer_addrs), ADDR8(tx_timer_values));
+}
+
+void tx_tdd_schedule_start(const tx_tdd_config_t *tdd, uint32_t phytime) {
     if (PHYTIMERS_THROUGH_M4) {
+        timer_wait_done();
         phytimer_data.m4_args.phytime = phytime;
         phytimer_data.m4_args.cmd = M4_PHYTIME_CMD_TDD_START;
         vspa_to_host_signal(1 << 16);
     } else {
-        // tx_timer_values[0] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[1] = ePhyTimerComparatorOut1;
-        tx_timer_values[2] = phytime + tdd->dac_allowed;
-        // tx_timer_values[3] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[4] = tdd->pa_on_comparator_out;
-        tx_timer_values[5] = phytime + tdd->pa_on;
-        // tx_timer_values[6] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[7] = tdd->rf_sw_on_comparator_out;
-        tx_timer_values[8] = phytime + tdd->rf_sw_on;
-        const uint16_t count = tdd->rf_sw_on_comparator_out == ePhyTimerComparatorNoChange ? 6 : 9;
-        dmac_enable(DMAC_DI32 | PHY_TMR_DMA_CHAN, count, ADDR8(tx_timer_addrs), ADDR8(tx_timer_values));
+        tx_tdd_schedule(ePhyTimerComparatorOut1, phytime + tdd->dac_allowed, tdd->pa_on_comparator_out, phytime + tdd->pa_on,
+                        tdd->rf_sw_on_comparator_out, phytime + tdd->rf_sw_on);
     }
 }
 
 void tx_tdd_schedule_end(const tx_tdd_config_t *tdd, uint32_t phytime, uint32_t rf_switch_phytime) {
-    timer_wait_done();
     if (PHYTIMERS_THROUGH_M4) {
+        timer_wait_done();
         phytimer_data.m4_args.phytime = phytime;
         phytimer_data.m4_args.cmd = M4_PHYTIME_CMD_TDD_END;
         vspa_to_host_signal(1 << 16);
     } else {
-        // tx_timer_values[0] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[1] = ePhyTimerComparatorOut0;
-        tx_timer_values[2] = phytime + tdd->dac_allowed;
-        // tx_timer_values[3] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[4] = tdd->pa_off_comparator_out;
-        tx_timer_values[5] = phytime + tdd->pa_off;
-        // tx_timer_values[6] = PHY_TIMER_COMPARATOR_DISABLE | PHY_TIMER_COMPARATOR_CLEAR_INT;
-        tx_timer_values[7] = tdd->rf_sw_off_comparator_out;
-        tx_timer_values[8] = rf_switch_phytime + tdd->rf_sw_off;
-        const uint16_t count = tdd->rf_sw_off_comparator_out == ePhyTimerComparatorNoChange ? 6 : 9;
-        dmac_enable(DMAC_DI32 | PHY_TMR_DMA_CHAN, count, ADDR8(tx_timer_addrs), ADDR8(tx_timer_values));
+        tx_tdd_schedule(ePhyTimerComparatorOut0, phytime + tdd->dac_allowed, tdd->pa_off_comparator_out, phytime + tdd->pa_off,
+                        tdd->rf_sw_off_comparator_out, rf_switch_phytime + tdd->rf_sw_off);
     }
 }

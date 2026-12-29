@@ -28,12 +28,12 @@ extern void proxy_post(void);
 
 struct VSPA_Stats vspa_core_stats;
 
-static inline void MBoxPost(int16_t mbox, uint64_t msg64) {
-    // if (mbox == 0)
-    //     host_mbox0_post(msg64);
-    // else
-    //     host_mbox1_post(msg64);
-    iowr64(VCPU_OUT_0_MSB + mbox * 8, msg64);
+// The LSB write sends the message. Two 32-bit writes: 64-bit arithmetic on the words is large, and MAKEDWORD() of a
+// variable MSB puts it in both words.
+static inline void MBoxPost(int16_t mbox, uint32_t msb, uint32_t lsb) {
+    const uint16_t reg = VCPU_OUT_0_MSB + mbox * (VCPU_OUT_1_MSB - VCPU_OUT_0_MSB);
+    iowr(reg, msb);
+    iowr(reg + 1, lsb);
 }
 
 static void HandleCommandFlags(void) {
@@ -65,7 +65,8 @@ static void HandleCommandFlags(void) {
 static void clean_state(void) {
     // enter DMA flush
     axiq_rx_disable();
-    axiq_fifo_tx_disable(AXIQ_BANK_0, AXIQ_FIFO_TX0);
+    // not axiq_fifo_tx_disable(): it looks the FIFO's bits up at run time, which takes 300 bytes of PRAM
+    iowr(AXIQ_CR3, AXIQ_CR_FIELD_ENABLE << AXIQ_CR_SHIFT_TX0, AXIQ_CR_DISABLE << AXIQ_CR_SHIFT_TX0);
 
     // abort all DMA operations
     iowr(DMA_STAT_ABORT, 0xFFFFFFFF);
@@ -139,34 +140,37 @@ static inline void stream_start_now(uint32_t phytime, bool specific_time) {
 }
 
 void HandleCommand(uint64_t msg64, int16_t mbox) {
-    const mbox_opc_e op_code = (mbox_opc_e)((HIWORD(msg64) & 0xFF000000) >> 24);
     const uint32_t msg_msb = HIWORD(msg64);
     const uint32_t msg_lsb = LOWORD(msg64);
+    const mbox_opc_e op_code = (mbox_opc_e)(msg_msb >> 24);
+    // the reply
+    uint32_t value = 0;
+    int32_t status = lime_Result_Success;
 
     switch (op_code) {
     case MBOX_OPC_RX_CHAN_SELECT: {
         const uint8_t lane = msg_lsb & 0xFF;
         const uint8_t channel = (msg_lsb >> 8) & 0xFF;
-        msg64 = (MAKEDWORD(0, rx_select_channel(lane, (e_rx_channel)channel)));
+        status = rx_select_channel(lane, (e_rx_channel)channel);
         break;
     }
     case MBOX_OPC_TX_CHAN_SELECT: {
         const uint8_t pipe = msg_lsb & 0xFF;
         const uint8_t channel = (msg_lsb >> 8) & 0xFF;
-        msg64 = (MAKEDWORD(0, tx_select_channel(pipe, (e_tx_channel)channel)));
+        status = tx_select_channel(pipe, (e_tx_channel)channel);
         break;
     }
     case MBOX_OPC_SET_SAMPLE_FORMAT: {
         const uint8_t lane = msg_lsb & 0xFF;
         const iq_sample_format_e format = (iq_sample_format_e)((msg_lsb >> 8) & 0xFF);
         const bool tx = msg_lsb & (1 << 16);
-        msg64 = (MAKEDWORD(0, tx ? tx_set_sample_format(lane, format) : rx_set_sample_format(lane, format)));
+        status = tx ? tx_set_sample_format(lane, format) : rx_set_sample_format(lane, format);
         break;
     }
     case MBOX_OPC_SINGLE_TONE_TX: {
         const uint8_t lane = 0;// msg_lsb & 0xFF;
         const bool enable = msg_lsb & (1 << 16);
-        msg64 = (MAKEDWORD(0, tx_tone_enable(lane, enable)));
+        status = tx_tone_enable(lane, enable);
         break;
     }
     case MBOX_OPC_DONE_SWRESET:
@@ -174,44 +178,42 @@ void HandleCommand(uint64_t msg64, int16_t mbox) {
         break;
 
     case MBOX_OPC_GET_FEATURES_MAP: {
-        msg64 = (MAKEDWORD(ADDR8(features_map), lime_Result_Success));
+        value = ADDR8(features_map);
         break;
     }
     case MBOX_OPC_RX_FFT: {
         const uint32_t freq_ctrl_word = msg_lsb;
         const uint16_t channel = msg_msb & 0x3;
-        const int status = rx_dft_start((e_rx_channel)channel, freq_ctrl_word);
+        status = rx_dft_start((e_rx_channel)channel, freq_ctrl_word);
         if (status == lime_Result_Success)
             return; // the result is posted when the DFT completes
-        msg64 = (MAKEDWORD(0, (uint32_t)status));
         break;
     }
     case MBOX_OPC_STREAM_START: {
         const uint32_t phytime = msg_lsb;
         const bool specific_time = msg_msb & 0x1;
         stream_start_now(phytime, specific_time);
-        msg64 = (MAKEDWORD(0, lime_Result_Success));
         break;
     }
 #if TRACE_ENABLED
     case MBOX_OPC_TRACE_RESET: {
         l1_trace_clear();
         TRACE_EVENT(T_TRACE_PUSH, DEFAULT_THREAD_ID, 0);
-        msg64 = (MAKEDWORD(0, lime_Result_Success));
         break;
     }
 #endif
     case MBOX_OPC_PROXY_OFFSET: {
-        msg64 = (MAKEDWORD(0, proxy_set_address(msg_lsb)));
+        status = proxy_set_address(msg_lsb);
         break;
     }
 
     default:
         // not a valid command, NACK
-        msg64 = (MAKEDWORD(op_code, lime_Result_InvalidValue));
+        value = op_code;
+        status = lime_Result_InvalidValue;
         break;
     }
-    MBoxPost(mbox, msg64);
+    MBoxPost(mbox, value, (uint32_t)status);
 }
 
 static inline void ProcessMBox(void) {

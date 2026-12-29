@@ -211,13 +211,21 @@ static inline int16_t tx_ddr_pick_channel(const tx_ddr_pipeline_t *tx) {
 // Empties the DMA channels: aborts their reads, waits for them to stop and clears their flags, which aborted reads or
 // one that completed just before the abort still set. Counted by tx_ddr_complete() after the counters are reset, they
 // would advance them past the reads enqueued.
-static void tx_ddr_channels_reset(tx_ddr_pipeline_t *tx) {
+// The ring starts over with them.
+static void tx_ddr_ring_reset(tx_ddr_pipeline_t *tx) {
     dmac_abort(TX_DDR_DMA_MASK);
     WAIT_FOR(!dmac_is_running(TX_DDR_DMA_MASK), VSPA_DEFAULT_TIMEOUT);
     dma_clear_all_bits(TX_DDR_DMA_MASK);
     memset16(tx->channels, 0, sizeof(tx->channels));
     tx->next_channel = 0;
     tx->done_mask = 0;
+
+    tx->ddr.count_dmac_enque = 0;
+    tx->ddr.count_dmac_complete = 0;
+    tx->ddr.buffers_consumed = 0;
+    tx->enq_slot = tx->cpl_slot = tx->consumed_slot = 0;
+    tx->ready_buffer_offset = 0;
+    tx->end_outputs_left = 0;
 }
 
 static inline tx_meta_t *dac_next_enq_meta(dac_pipeline_t *pipe) { return &pipe->meta[pipe->afe.count_dmac_enque & 0x1]; }
@@ -272,21 +280,23 @@ static void tx_host_dma_reset(uint16_t pipe) {
 static void tx_ddr_reset(uint16_t pipe) {
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     timer_trig_immediate_async(PHY_TIMER_COMP_VSPA_GO_1, ePhyTimerComparatorOut0);
-    ddr_pipe_reset(&tx->ddr, ddr_read_buffer[pipe]);
-    tx->enq_slot = tx->cpl_slot = tx->consumed_slot = 0;
-    tx->ready_buffer_offset = 0;
-    tx->end_outputs_left = 0;
+    tx->ddr.base_buffer = ddr_read_buffer[pipe];
 #if MAX_INTERPOLATION_EXPONENT > 0
     tx->ring_len = interpolation_needs_work_memory(tx_pipe_exponent(pipe)) ? TX_DDR_RING - TX_DDR_RING_INT_SLOTS : TX_DDR_RING;
 #else
     tx->ring_len = TX_DDR_RING;
 #endif
-    const vspa_channel_config_t cfg = tx_channel_cfg[tx_dac[pipe].channel];
-    tx->channel_count = cfg.tx_ddr_extra_channels + 1 > TX_DDR_MAX_CHANNELS ? TX_DDR_MAX_CHANNELS : cfg.tx_ddr_extra_channels + 1;
-    tx->multi_burst_mask = cfg.tx_ddr_multi_burst ? (cfg.tx_ddr_multi_burst_extra << 1) | 1 : 0;
+    const vspa_channel_config_t *const cfg = &tx_channel_cfg[tx_dac[pipe].channel];
+#if TX_DDR_MAX_CHANNELS > 1
+    const uint16_t channel_count = cfg->tx_ddr_extra_channels + 1;
+    tx->channel_count = channel_count > TX_DDR_MAX_CHANNELS ? TX_DDR_MAX_CHANNELS : channel_count;
+#else
+    tx->channel_count = 1;
+#endif
+    tx->multi_burst_mask = cfg->tx_ddr_multi_burst ? (cfg->tx_ddr_multi_burst_extra << 1) | 1 : 0;
     tx_interpolation_clear(pipe);
     // memset16(tx->meta, 0, sizeof(tx->meta));
-    tx_ddr_channels_reset(tx);
+    tx_ddr_ring_reset(tx);
 }
 
 int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
@@ -297,9 +307,11 @@ int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
 
     // VSPA_TX0 is the only Tx channel, its AXIQ config is fixed
     tx_dac_reset(&tx_dac[pipe]);
+#if TX_CHANNEL_COUNT > 1
     // DAC DMA allowed comparator of the channel. The schedule table is shared, which is fine while there is one pipe.
     const uint16_t dac_allowed = tx_dac[pipe].afe.config->phytimer_id;
     tx_tdd_set_dac_allowed_comparator(dac_allowed);
+#endif
 
     tx_ddr_reset(pipe);
     tx_host_dma_reset(pipe);
@@ -743,16 +755,10 @@ static void tx_drop_ddr(uint16_t pipe) {
             vspa_to_host_signal(tx_hdma[pipe].vth_tcd_done_flag_mask);
         }
     }
-    tx_ddr_channels_reset(tx);
+    tx_ddr_ring_reset(tx);
 
     // tx_stats.dfe_compl = 0;
     // tx_stats.dfe_enq = 0;
-    ddr->count_dmac_enque = 0;
-    ddr->count_dmac_complete = 0;
-    ddr->buffers_consumed = 0;
-    tx->enq_slot = tx->cpl_slot = tx->consumed_slot = 0;
-    tx->ready_buffer_offset = 0;
-    tx->end_outputs_left = 0;
     memset16(tx->meta, 0, sizeof(tx->meta));
     tx_interpolation_clear(pipe);
 }
