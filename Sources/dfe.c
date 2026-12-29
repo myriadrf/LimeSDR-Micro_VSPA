@@ -5,6 +5,7 @@
  */
 
 #include "dfe.h"
+#include "nco_correlator.h"
 
 vspa_qec_params_t rx_qec_params[RX_CHANNEL_COUNT];
 vspa_qec_params_t tx_qec_params[TX_CHANNEL_COUNT];
@@ -38,4 +39,39 @@ void qec_init(void) {
         qec_params_reset(&rx_qec_params[channel]);
     for (uint16_t channel = 0; channel < TX_CHANNEL_COUNT; ++channel)
         qec_params_reset(&tx_qec_params[channel]);
+}
+
+// The loop's integrator. nco_correlate() at frequency 0 adds the buffer's samples to it.
+static struct {
+    nco_correlator_t integrator;
+    int16_t scale_log2; // dc_offset = -integrator.sum / 2^scale_log2, 0: not started
+} rx_dc[RX_PIPE_COUNT];
+
+// dst = -src * 2^log2 of a complex float, on the exponents as in qec_load(): the VCPU has no float arithmetic
+static __noinline void negate_scale(uint32_t *dst, const uint32_t *src, int16_t log2) {
+    const uint32_t delta = ((uint32_t)(int32_t)log2 << 23) + 0x80000000u;
+    for (uint16_t i = 0; i < 2; ++i) {
+        const uint32_t bits = src[i];
+        dst[i] = (bits << 1) ? bits + delta : bits;
+    }
+}
+
+void rx_dc_track_reset(uint16_t pipe) { rx_dc[pipe].scale_log2 = 0; }
+
+void rx_dc_track(uint16_t pipe, uint16_t channel, const cfixed16_t *samples, uint16_t dmem_lines_count, int16_t gain_log2) {
+    const uint16_t window_log2 = rx_qec_params[channel].dc_tracking_log2; // read once, the host may write it at any time
+    if (window_log2 == 0) {
+        rx_dc_track_reset(pipe);
+        return;
+    }
+    uint32_t *const dc_offset = (uint32_t *)&rx_qec_params[channel].dc_offset_i;
+    uint32_t *const sum = (uint32_t *)&rx_dc[pipe].integrator.sum;
+    // The samples are scaled by the sample format's gain, dc_offset is not
+    const int16_t scale_log2 = window_log2 + gain_log2;
+    if (rx_dc[pipe].scale_log2 != scale_log2) { // started, or the window has changed
+        rx_dc[pipe].scale_log2 = scale_log2;
+        negate_scale(sum, dc_offset, scale_log2);
+    }
+    nco_correlate(samples, dmem_lines_count, 0, &rx_dc[pipe].integrator);
+    negate_scale(dc_offset, sum, -scale_log2);
 }

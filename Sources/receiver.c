@@ -438,9 +438,11 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     // QEC also scales to the sample format: before decimation in place, otherwise straight into the DDR buffer
     if (exponent) {
         rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+        rx_dc_track(pipe, channel, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
         decimate_work(dec, exponent, dest + dec->samples_produced, buffer, ADC_XFER_SAMPLE_COUNT);
     } else {
         rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+        rx_dc_track(pipe, channel, dest, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
         dec->samples_produced = DDR_XFER_SAMPLE_COUNT;
     }
     const bool output_ready = dec->samples_produced >= DDR_XFER_SAMPLE_COUNT;
@@ -448,11 +450,13 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     // 16-bit full scale QEC in place, then keep the top 12 bits of each sample (the host scales I12 itself)
     const uint16_t exponent = 0;
     rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, 0);
+    rx_dc_track(pipe, channel, buffer, ADC_DMEM_LINES_COUNT, 0);
     comp16_12b((unsigned short *)dest, (unsigned short *)buffer, 1);
     const bool output_ready = true;
 #else
     const uint16_t exponent = 0;
     rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+    rx_dc_track(pipe, channel, dest, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
     const bool output_ready = true;
 #endif
 
@@ -656,6 +660,7 @@ void rx_lane_prime(uint16_t pipe) {
     rx_adc_pipe_reset(adc);
     rx_ddr_pipe_reset(pipe, ddr_write_buffer[pipe]);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
+    rx_dc_track_reset(pipe);
     rx_decimation_clear(pipe);
 }
 

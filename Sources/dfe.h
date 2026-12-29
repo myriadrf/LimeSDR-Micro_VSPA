@@ -47,4 +47,11 @@ static inline void tx_qec_correction(uint16_t channel, cfixed16_t *dataOut, cons
              dmem_lines_count);
 }
 
+// Rx DC offset tracking (vspa_qec_params_t::dc_tracking_log2). Call with every ADC buffer after its rx_qec_correction().
+// @param samples the corrected samples
+// @param gain_log2 the gain given to rx_qec_correction()
+void rx_dc_track(uint16_t pipe, uint16_t channel, const cfixed16_t *samples, uint16_t dmem_lines_count, int16_t gain_log2);
+// The pipe's tracking starts over from the channel's dc_offset_i/q
+void rx_dc_track_reset(uint16_t pipe);
+
 #endif /* DFE_H_ */
