@@ -856,6 +856,16 @@ int tx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
     return lime_Result_Success;
 }
 
+// The transmission stopped before its END: the window ends now
+static __noinline void tx_window_abort(dac_pipeline_t *dac) {
+    if (dac->in_progress)
+        tx_window_record(dac, phytime_now());
+    dac->in_progress = false;
+    rx_gate_open();
+    dac->end_scheduled = false;
+    dac->end_deferred = false;
+}
+
 static inline void tx_handle_dac_underrun(void) {
     TRACE_START_DURATION(t1);
     const uint16_t pipe = 0;
@@ -876,12 +886,7 @@ static inline void tx_handle_dac_underrun(void) {
     // tx_lane_prime() does, otherwise the restarted burst is never clocked out.
     axiq_pipe_enable(dac->afe.config);
 
-    if (dac->in_progress)
-        tx_window_record(dac, phytime_now());
-    dac->in_progress = false;
-    rx_gate_open();
-    dac->end_scheduled = false;
-    dac->end_deferred = false;
+    tx_window_abort(dac);
     dac->force_start = true;
 
     // discard following buffers that would be late as a whole; the restart (force_start) begins at the first sample of
@@ -941,6 +946,8 @@ void tx_lane_prime(uint16_t pipe) {
 void tx_lane_abort(uint16_t pipe) {
     tx_drop_ddr(pipe);
     afe_pipe_abort(&tx_dac[pipe].afe);
+    // else the window would last until the next Tx stream, and keep Rx half duplex and DC tracking from working
+    tx_window_abort(&tx_dac[pipe]);
 }
 
 int tx_tone_enable(uint16_t pipe, bool enable) {

@@ -70,7 +70,11 @@ typedef struct vspa_qec_params {
     // value at the stream's start. The host must not write them meanwhile. A first order loop, the window is its time
     // constant: it removes a notch of ADC rate / (2pi * window) to each side of DC. Requires fw_config_t::rx_dc_tracking.
     uint32_t dc_tracking_log2;
-    uint32_t reserved; // pads to 32 bytes, the array stride host uses
+    // Rx only: when not 0, tracking stops during Tx transmission windows: ADC buffers that overlap one do not change
+    // dc_offset_i/q, which still applies to them. For TDD, where the transmitter's leakage would bias the average. Not for
+    // continuous Tx, a single endless window: the offset would not be updated, except while the window's start is 2^31 to
+    // 2^32 PHY timer ticks ago. Pads the struct to 32 bytes, the array stride host uses.
+    uint32_t dc_tracking_tx_hold;
 } vspa_qec_params_t;
 #ifdef __cplusplus
 static_assert(sizeof(vspa_qec_params_t) == 32, "host indexes the VSPA array with the same stride");

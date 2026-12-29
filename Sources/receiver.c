@@ -60,6 +60,10 @@
 // Lead of the restart after a Tx window (half duplex gating), doubled on each failed attempt too
 #define RX_GATE_LEAD_TICKS 512
 
+// DC offset tracking on hold for a Tx window also skips this much around it, for the PA and RF switch, which switch up to
+// 128 ticks from the window's edges (tx_tdd_config_t), and the delays of the analog paths
+#define RX_DC_HOLD_MARGIN_TICKS 256
+
 #define RX_DFT_SIZE ADC_XFER_SAMPLE_COUNT // samples: one ADC buffer
 #define RX_DFT_BIN_FCW ((uint32_t)(0x80000000u / (RX_DFT_SIZE >> 1))) // frequency offset of 1 DFT bin
 
@@ -423,6 +427,23 @@ static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
 
 static void rx_resync(uint16_t pipe) { rx_restart(pipe, false, RX_TX_GATING ? phytime_now() : 0); }
 
+// Whether the ADC buffer that starts at buffer_time (ADC sample time since the stream origin) overlaps a Tx transmission
+// window widened by margin ticks at both ends
+static bool rx_buffer_in_tx_window(uint16_t pipe, uint64_t buffer_time, uint32_t margin) {
+    const uint32_t begin = stream_origin_phyticks + (uint32_t)buffer_time;
+    return tx_window_overlaps(begin - margin,
+                              begin + (ADC_XFER_SAMPLE_COUNT >> rx_pipe_cfg(pipe)->clock_divider_disabled) + margin);
+}
+
+// DC offset tracking with an ADC buffer's corrected samples, unless it is on hold for a Tx window
+static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, int16_t gain_log2, uint64_t buffer_time) {
+    const uint16_t channel = rx_adc[pipe].channel;
+    const vspa_qec_params_t *const qec = &rx_qec_params[channel];
+    if (qec->dc_tracking_log2 && qec->dc_tracking_tx_hold && rx_buffer_in_tx_window(pipe, buffer_time, RX_DC_HOLD_MARGIN_TICKS))
+        return;
+    rx_dc_track(pipe, channel, samples, ADC_DMEM_LINES_COUNT, gain_log2);
+}
+
 // @param buffer ADC buffer, not QEC corrected yet
 static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint64_t buffer_time) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
@@ -436,27 +457,25 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     const uint16_t exponent = cfg->oversample_exponent;
 
     // QEC also scales to the sample format: before decimation in place, otherwise straight into the DDR buffer
-    if (exponent) {
-        rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
-        rx_dc_track(pipe, channel, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+    cfixed16_t *const corrected = exponent ? buffer : dest;
+    rx_qec_correction(channel, corrected, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+    rx_dc_update(pipe, corrected, rx_format_gain_log2[pipe], buffer_time);
+    if (exponent)
         decimate_work(dec, exponent, dest + dec->samples_produced, buffer, ADC_XFER_SAMPLE_COUNT);
-    } else {
-        rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
-        rx_dc_track(pipe, channel, dest, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+    else
         dec->samples_produced = DDR_XFER_SAMPLE_COUNT;
-    }
     const bool output_ready = dec->samples_produced >= DDR_XFER_SAMPLE_COUNT;
 #elif RX_PACK12
     // 16-bit full scale QEC in place, then keep the top 12 bits of each sample (the host scales I12 itself)
     const uint16_t exponent = 0;
     rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, 0);
-    rx_dc_track(pipe, channel, buffer, ADC_DMEM_LINES_COUNT, 0);
+    rx_dc_update(pipe, buffer, 0, buffer_time);
     comp16_12b((unsigned short *)dest, (unsigned short *)buffer, 1);
     const bool output_ready = true;
 #else
     const uint16_t exponent = 0;
     rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
-    rx_dc_track(pipe, channel, dest, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
+    rx_dc_update(pipe, dest, rx_format_gain_log2[pipe], buffer_time);
     const bool output_ready = true;
 #endif
 
@@ -525,11 +544,7 @@ static inline void adc_dma_complete(uint16_t pipe) {
 // Half duplex: whether the ADC buffer that starts at buffer_time (ADC sample time since the stream origin) overlaps a Tx
 // transmission window. Gaps are whole ADC buffers, the ADC keeps sampling and its buffers keep their timing.
 static inline bool rx_half_duplex_gap(uint16_t pipe, uint64_t buffer_time) {
-    const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
-    if (!cfg->half_duplex)
-        return false;
-    const uint32_t begin = stream_origin_phyticks + (uint32_t)buffer_time;
-    return tx_window_overlaps(begin, begin + (ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled));
+    return rx_pipe_cfg(pipe)->half_duplex && rx_buffer_in_tx_window(pipe, buffer_time, 0);
 }
 
 #if RX_TX_GATING
