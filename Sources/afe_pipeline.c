@@ -24,6 +24,7 @@ static inline uint32_t axiq_fifo_status(const axiq_config_t *axiq) {
     return iord(axiq->sr_index, (AXIQ_SR_FIELD_FIFO & AXIQ_SR_FIELD_ERROVER | AXIQ_SR_FIELD_ERRUNDER) << axiq->sr_shift);
 }
 
+// Stops the pipe's DMA and resets its AXIQ FIFO. Leaves the FIFO disabled and its rx/tx allowed signal low.
 void axiq_pipe_reset(afe_pipeline_t *pipe) {
     const uint32_t dma_mask = (1 << afe_dma_channel(pipe));
     axiq_pipe_enable(pipe->config);
@@ -34,11 +35,12 @@ void axiq_pipe_reset(afe_pipeline_t *pipe) {
     // wait for DMA to completely stop before issuing new commands
     WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
 
-    // fifo ptr_rst, exits flush mode
+    // fifo ptr_rst, exits flush mode. The allowed signal has to be high: with it low Tx stops after a few bursts
     dmac_enable(pipe->config->dmac_ctrl_flags | DMAC_PRST_REQ, 16, pipe->config->axi_fifo_addr,
                 VCPU_ADDR_FOR_DMA(pipe->base_buffer));
 
-    WAIT_FOR(dmac_is_complete(dma_mask), VSPA_DEFAULT_TIMEOUT);
+    // not dmac_is_complete(): an aborted transfer never completes
+    WAIT_FOR(!dmac_is_enabled(dma_mask), VSPA_DEFAULT_TIMEOUT);
     timer_trig_immediate_async(pipe->config->phytimer_id, ePhyTimerComparatorOut0);
     // timer_wait_done();
     dma_clear_all_bits(dma_mask);
@@ -51,16 +53,6 @@ void afe_pipe_reset(afe_pipeline_t *pipe) {
     pipe->buffers_consumed = 0;
 
     axiq_pipe_reset(pipe);
-}
-
-void afe_pipe_abort(afe_pipeline_t *pipe) {
-    const uint32_t dma_mask = 1 << afe_dma_channel(pipe);
-    axiq_fifo_disable(pipe->config); // enter DMA flush mode
-    dmac_abort(dma_mask);
-    WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
-    timer_trig_immediate_async(pipe->config->phytimer_id, ePhyTimerComparatorOut0);
-    dmac_clear_complete(dma_mask);
-    dmac_clear_event(dma_mask);
 }
 
 // @return true if AXIQ FIFO has overrun, and samples were lost

@@ -87,7 +87,7 @@ static inline uint16_t afe_dma_channel(const afe_pipeline_t *pipe) { return pipe
 bool axiq_fifo_errors(afe_pipeline_t *pipe);
 
 void afe_pipe_reset(afe_pipeline_t *pipe);
-void afe_pipe_abort(afe_pipeline_t *pipe);
+void axiq_pipe_reset(afe_pipeline_t *pipe);
 
 static inline uint32_t phytime_now(void) { return gpird(4); }
 

@@ -582,7 +582,7 @@ static inline bool rx_half_duplex_gap(uint16_t pipe, uint32_t buffer_time) {
 static bool rx_gate_stop(uint16_t pipe) {
     if (pipe != 0 || !tx_window_active())
         return false;
-    afe_pipe_abort(&rx_adc[pipe].afe);
+    axiq_pipe_reset(&rx_adc[pipe].afe);
     rx_gated = true;
     ++rx_gate_stats.stops;
     return true;
@@ -744,7 +744,7 @@ void rx_lane_stop(uint16_t pipe) {
 #if RX_TX_GATING
     rx_gated = false;
 #endif
-    afe_pipe_abort(&rx_adc[pipe].afe);
+    axiq_pipe_reset(&rx_adc[pipe].afe);
     rx_adc[pipe].sampling = false;
 }
 

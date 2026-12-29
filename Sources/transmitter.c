@@ -945,7 +945,7 @@ void tx_lane_prime(uint16_t pipe) {
 // Aborts any pending transfers and resets the pipeline's AXIQ FIFO
 void tx_lane_abort(uint16_t pipe) {
     tx_drop_ddr(pipe);
-    afe_pipe_abort(&tx_dac[pipe].afe);
+    axiq_pipe_reset(&tx_dac[pipe].afe);
     // else the window would last until the next Tx stream, and keep Rx half duplex and DC tracking from working
     tx_window_abort(&tx_dac[pipe]);
 }
