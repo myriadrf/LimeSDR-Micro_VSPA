@@ -61,6 +61,10 @@ static void HandleCommandFlags(void) {
     clear_htv_signal(flags); // clear processed flags
 }
 
+// Stops everything that could wake the VCPU up, and drops the pending events. The host cleans up the rest when it loads a
+// firmware (limesuiteng vspa_loader.c, reset_dma()): it waits for the aborted DMA channels to stop and clears their status.
+// What is left here either can only be cleared by the VCPU (EXT_GO_STAT, HOST_VCPU_FLAGS, the CONTROL go flags), or has to
+// be done while no event handler can run and start new transfers.
 static void clean_state(void) {
     // enter DMA flush
     axiq_rx_disable();
@@ -69,41 +73,17 @@ static void clean_state(void) {
 
     // abort all DMA operations
     iowr(DMA_STAT_ABORT, 0xFFFFFFFF);
-    iowr(IPPURC, (0x1 << 29) | (0x1 << 31)); // Abort IPPU and clear any pending error.
-    iowr(0x300 >> 2, 0x1 << 2); // FECU disable all pending operations.
-    iowr(0x364 >> 2, 0x1 << 10); // FECU clear errors
+    iowr(DMA_GO_STAT, 0xFFFFFFFF);
+
+    // drop the unread host message, the loader sends one for older firmware before it starts the VCPU. Has to be read
+    // before its go flag is cleared.
+    iord(VCPU_IN_0_LSB);
 
     // disable GO event sources
     iowr(EXT_GO_ENA, 0); // Disable all external events.
     iowr(EXT_GO_STAT, 0xFF); // Clear all external events, GOs are triggred by rising edges
     iowr(CONTROL, 0x0FF01AA3, 0x00F000A2);
-
-    // Host interface:
     iowr(HOST_VCPU_FLAGS0, 0xFFFFFFFF);
-    iowr(HOST_VCPU_FLAGS1, 0xFFFFFFFF);
-
-    // readout host to VCPU messages
-    iord(VCPU_IN_0_LSB);
-    iord(VCPU_IN_1_LSB);
-
-    // AXI slave interface:
-    // Disable AXI slave events.
-    // iowr(AXISLV_GOEN1, 0);
-    // iowr(AXISLV_GOEN0, 0);
-    // Clear all AXI slave flags
-    // iowr(AXISLV_FLAGS0, 0xFFFFFFFF);
-    // iowr(AXISLV_FLAGS1, 0xFFFFFFFF);
-
-    // DMA engine:
-    // probably should add timeout in case DMA engine would be stuck
-    while (iord(DMA_XRUN_STAT)) {
-    }
-
-    // DMA engine state
-    iowr(DMA_XFRERR_STAT, 0xFFFFFFFF);
-    iowr(DMA_CFGERR_STAT, 0xFFFFFFFF);
-    iowr(DMA_COMP_STAT, 0xFFFFFFFF);
-    iowr(DMA_GO_STAT, 0xFFFFFFFF);
 
     // According to manual, CONTROL host_go bit when set, it requests that VCPU
     // start processing instructions at PMEM address 0 (assuming VCPU is stopped).
