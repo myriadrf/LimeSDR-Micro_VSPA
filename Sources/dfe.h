@@ -15,12 +15,9 @@
 #include "vspa_memorymap.h"
 
 // Per channel QEC parameters, written by host through the features map (VSPA_CHANNEL_RX/TX_QEC_ARRAY). Not DMEM line
-// aligned: the kernel only reads the line aligned qec_work_params copy.
+// aligned: the kernel only reads the line aligned qec_work_params copy. Passthrough in the firmware image.
 extern vspa_qec_params_t rx_qec_params[RX_CHANNEL_COUNT];
 extern vspa_qec_params_t tx_qec_params[TX_CHANNEL_COUNT];
-
-// Sets all channels' QEC to passthrough
-void qec_init(void);
 
 // txiqcomp loads the whole DMEM line holding its config and reads the parameters at fixed offsets from the line start,
 // so the config must be DMEM line aligned. The per channel parameters share DMEM lines, so the channel's parameters are

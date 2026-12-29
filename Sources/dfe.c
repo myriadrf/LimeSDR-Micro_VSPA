@@ -7,19 +7,15 @@
 #include "dfe.h"
 #include "nco_correlator.h"
 
-vspa_qec_params_t rx_qec_params[RX_CHANNEL_COUNT];
-vspa_qec_params_t tx_qec_params[TX_CHANNEL_COUNT];
-structTXIQCompParams qec_work_params DMEM_LINE_HEAD;
+// Static IQ imbalance correction is passthrough until the host writes the parameters
+#define QEC_PASSTHROUGH { .ftaps = { 0.0f, 0.0f, 1.0f, 1.0f } }
 
-static void qec_params_reset(vspa_qec_params_t *params) {
-    // ftaps {0, 0, 1, 1}: static IQ imbalance correction is passthrough
-    params->dc_offset_i = 0.0;
-    params->dc_offset_q = 0.0;
-    params->ftaps[0] = 0.0;
-    params->ftaps[1] = 0.0;
-    params->ftaps[2] = 1.0;
-    params->ftaps[3] = 1.0;
-}
+#if RX_CHANNEL_COUNT != 4 || TX_CHANNEL_COUNT != 1
+#error "every channel needs a QEC_PASSTHROUGH initializer"
+#endif
+vspa_qec_params_t rx_qec_params[RX_CHANNEL_COUNT] = { QEC_PASSTHROUGH, QEC_PASSTHROUGH, QEC_PASSTHROUGH, QEC_PASSTHROUGH };
+vspa_qec_params_t tx_qec_params[TX_CHANNEL_COUNT] = { QEC_PASSTHROUGH };
+structTXIQCompParams qec_work_params DMEM_LINE_HEAD;
 
 structTXIQCompParams *qec_load(const vspa_qec_params_t *params, int16_t gain_log2) {
     // Exact power of 2 scaling by adding to the float exponents, without float arithmetic on the VCPU. Zeros stay zero;
@@ -32,13 +28,6 @@ structTXIQCompParams *qec_load(const vspa_qec_params_t *params, int16_t gain_log
         dst[i] = (bits << 1) ? bits + exponent_delta : bits;
     }
     return &qec_work_params;
-}
-
-void qec_init(void) {
-    for (uint16_t channel = 0; channel < RX_CHANNEL_COUNT; ++channel)
-        qec_params_reset(&rx_qec_params[channel]);
-    for (uint16_t channel = 0; channel < TX_CHANNEL_COUNT; ++channel)
-        qec_params_reset(&tx_qec_params[channel]);
 }
 
 // The loop's integrator. nco_correlate() at frequency 0 adds the buffer's samples to it.

@@ -313,7 +313,6 @@ __attribute__((noreturn)) void main(void) {
     clean_state();
 
     l1_trace_init();
-    qec_init();
 
     receiver_init();
     transmitter_init();
