@@ -103,24 +103,12 @@ NCO_CORR_LOOP_END:
     set.VRAptr rS0, 2*_VR;
     set.VRAincr rS0, 4;                             // 1 complex float, runs from R2[0] on to R3[0]
     set.VRAptr rV, 4*_VR;
-    nop;
+    set.loop 7, 2;                                  // 14 more elements
     rd S0;  rd S1;  rd S2;          set.Smode S0word, S1cplx1, S2zeros;
     rd S0;
     rd S0;  cmad;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
-    rd S0;  cmac;
+    rd S0;  cmac;                   loop_begin;
+    rd S0;  cmac;                   loop_end;
     cmac;
     cmac;
     nop;
@@ -141,97 +129,3 @@ NCO_CORR_LOOP_END:
     nop;
     nop;
 _nco_correlate_end:
-
-    .section .text.nco_hann_combine
-
-// void nco_hann_combine(const nco_correlator_t *terms, cfloat32_t *out);
-//
-// *out = terms[0].sum - (terms[1].sum + terms[2].sum) / 2, see nco_correlator.h. The VCPU has no scalar float arithmetic
-// and the compiler's soft float library does not fit in PRAM.
-//
-// Arguments:
-// a0: terms
-// a1: out
-//
-// Clobbers: a0, g3, g4, R0, R1, R2, R4, VRA pointers, source modes, precision.
-//
-// VRA layout:
-// R0[0:5]: terms[0..2].sum
-// R1[0:1]: {1, 0}
-// R2[0:1]: {-0.5, 0}
-// R4[0:1]: result, only AU lane 0 is meaningful
-//
-// rS1: R1, then stays on R2
-#define NCO_FLOAT_ONE 0x3F800000
-#define NCO_FLOAT_MINUS_HALF 0xBF000000
-#define NCO_STATE_SUM_OFFSET 2  // half words, phase
-#define NCO_STATE_NEXT_SUM 4    // half words, from sum.imag to the sum.real of the next term
-
-    .global _nco_hann_combine
-    .type _nco_hann_combine, @function
-    .size _nco_hann_combine, _nco_hann_combine_end - _nco_hann_combine
-_nco_hann_combine:
-    clr.VRA;
-    set.prec single, single, single, single, single;
-    add a0, NCO_STATE_SUM_OFFSET;
-    set.VRAincr rV, 2;                              // 1 full word
-
-    // A load is valid after 3 more instructions, the setup below fills those delay slots
-    ld g3, [a0]+2;
-    ld g4, [a0]+NCO_STATE_NEXT_SUM;
-    clr R1;
-    clr R2;
-    set.VRAincr rS0, 4;                             // 1 complex float
-    mv.w [rV], g3;
-    mv.w [rV], g4;
-    ld g3, [a0]+2;
-    ld g4, [a0]+NCO_STATE_NEXT_SUM;
-    set.VRAptr rS0, 0;
-    set.VRAincr rS1, _VR;
-    set.VRArange1 rS1, 2*_VR, 2*_VR;
-    mv.w [rV], g3;
-    mv.w [rV], g4;
-    ld g3, [a0]+2;
-    ld g4, [a0]+0;
-    set.VRAptr rS1, 1*_VR;
-    nop;
-    nop;
-    mv.w [rV], g3;
-    mv.w [rV], g4;
-
-    mv g3, NCO_FLOAT_ONE;
-    mv g4, NCO_FLOAT_MINUS_HALF;
-    set.VRAptr rV, 1*_VR;
-    nop;
-    mv.w [rV], g3;
-    set.VRAptr rV, 2*_VR;
-    nop;
-    mv.w [rV], g4;
-
-    set.VRAincr rV, 0;
-    set.VRAptr rV, 4*_VR;
-
-    // S0 duplicates each sum to all AU lanes, S1 lane 0 holds its gain. rd to cmac takes 2 cycles, cmac to wr takes 4.
-    rd S0;  rd S1;  rd S2;  set.Smode S0word, S1hlinecplx, S2zeros;
-    rd S0;  rd S1;
-    rd S0;  rd S1;  cmad;
-    cmac;
-    cmac;
-    nop;
-    nop;
-    nop;
-    wr.hlinecplx;
-
-    set.VRAptr rS0, 4*_VR;
-    set.VRAincr rS0, 2;
-    nop;
-    mv.w g3, [rS0];
-    mv.w g4, [rS0];
-    nop;
-    st [a1]+2, g3;
-    st [a1]+0, g4;
-
-    rts;
-    nop;
-    nop;
-_nco_hann_combine_end:

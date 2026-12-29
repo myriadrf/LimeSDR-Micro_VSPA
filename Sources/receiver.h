@@ -64,7 +64,7 @@ void rx_stream_started(void);
 
 void rx_ddr_dma_complete(uint16_t lane);
 
-// DFT measurement of a single frequency on an Rx channel, done on pipe 0 over several GO events.
+// Hann windowed DFT measurement of a single frequency on an Rx channel, done on pipe 0 over several GO events.
 // @param fcw frequency control word, frequency / 2^32 as a fraction of the host side sample rate
 int rx_dft_start(e_rx_channel channel, int32_t fcw);
 

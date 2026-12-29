@@ -60,22 +60,18 @@
 // Lead of the restart after a Tx window (half duplex gating), doubled on each failed attempt too
 #define RX_GATE_LEAD_TICKS 512
 
-#define RX_DFT_SIZE ADC_XFER_SAMPLE_COUNT // samples
-#define RX_DFT_BUFFER_COUNT (RX_DFT_SIZE / ADC_XFER_SAMPLE_COUNT)
+#define RX_DFT_SIZE ADC_XFER_SAMPLE_COUNT // samples: one ADC buffer
+#define RX_DFT_BIN_FCW ((uint32_t)(0x80000000u / (RX_DFT_SIZE >> 1))) // frequency offset of 1 DFT bin
 
+static uint32_t rx_dft_fcw; // at the ADC sample rate
+static bool rx_dft_pending; // the capture's buffer has not been measured yet
+
+// The host reads the DFT result from .state.sum on. The correlator counts the mixer's phase from the time in
+// phase_origin, so the host rotates sum by fcw * (the ADC sample index of phase_origin) to reference it to the PHY timer's
+// origin instead: a tone coherent with the sample clock then keeps its phase from one DFT to the next.
 static struct {
-    uint16_t channel; // e_rx_channel
-    uint16_t buffers_left; // ADC buffers still to be correlated
-    int32_t fcw; // as requested by the host, adjusted to the ADC sample rate when acquisition starts
-} rx_dft;
-
-static nco_correlator_t hann_terms[NCO_HANN_TERMS];
-// The host reads the DFT result here. The correlators count the mixer's phase from the capture start, so the host
-// rotates sum by fcw * (the ADC sample index of start_phytime) to reference it to the PHY timer's origin instead:
-// a tone coherent with the sample clock then keeps its phase from one DFT to the next.
-struct {
-    cfloat32_t sum; // nco_hann_combine() of the correlators
-    uint32_t start_phytime; // the comparator time that starts the capture
+    nco_correlator_t state;
+    uint32_t phase_origin; // phytime, RX_DFT_SIZE / 2 samples before the capture's start
 } dft_result;
 
 extern uint32_t stream_origin_phyticks;
@@ -475,27 +471,33 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     }
 }
 
-// Returns true once the DFT is complete: the lane is stopped then, and its ADC transfer must not be enqueued again,
-// or the ADC would keep running on the DFT path after it.
-static bool rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
-    if (rx_dft.buffers_left == 0)
-        return true; // a transfer that was already in flight when the DFT completed
-    const int32_t fcw = rx_dft.fcw;
-    const uint32_t hann_bin_fcw = (0x80000000u / (RX_DFT_SIZE >> 1)); // frequency offset of 1 DFT bin
-    nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw, &hann_terms[0]);
-    nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw - hann_bin_fcw, &hann_terms[1]);
-    nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw + hann_bin_fcw, &hann_terms[2]);
+// Measures the captured buffer, stops the lane and posts the result. The ADC transfer must not be enqueued again after
+// it, or the ADC would keep running on the DFT path.
+//
+// The Hann window (coherent gain 1) is applied in the frequency domain, by summing DFTs at neighbouring bins:
+//   w[n] = 1 - cos(2pi*n/N) = 1 + cos(2pi*m/N), m = n + N/2
+//   sum(w[n] * x[n] * exp(-j*2pi*f*m)) = X(f) + (X(f - 1/N) + X(f + 1/N)) / 2
+// With the mixer's phase counted from N/2 samples before the capture all the terms add up with the same sign, so one
+// correlator accumulates them: X(f) twice, of samples scaled by 1/2.
+static __noinline void rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
+    if (!rx_dft_pending)
+        return; // a transfer that was already in flight when the DFT completed
+    rx_dft_pending = false;
 
-    if (--rx_dft.buffers_left == 0) {
-        nco_hann_combine(hann_terms, &dft_result.sum);
-        rx_lane_stop(pipe);
-        // Post the result. The words are written separately: MAKEDWORD() of a variable address puts it in both halves
-        // (the host read 0x3408_3408), the LSB has to hold the status.
-        iowr(VCPU_OUT_0_MSB, ADDR8(dft_result));
-        iowr(VCPU_OUT_0_LSB, (uint32_t)lime_Result_Success);
-        return true;
+    rx_qec_correction(rx_adc[pipe].channel, buffer, buffer, ADC_DMEM_LINES_COUNT, -1);
+    uint32_t fcw = rx_dft_fcw - RX_DFT_BIN_FCW;
+    for (uint16_t i = 0; i < 4; ++i) { // bins -1, 0, 0, +1
+        dft_result.state.phase = RX_DFT_SIZE / 2;
+        nco_correlate(buffer, ADC_DMEM_LINES_COUNT, fcw, &dft_result.state);
+        if (i != 1)
+            fcw += RX_DFT_BIN_FCW;
     }
-    return false;
+
+    rx_lane_stop(pipe);
+    // Post the result. The words are written separately: MAKEDWORD() of a variable address puts it in both halves
+    // (the host read 0x3408_3408), the LSB has to hold the status.
+    iowr(VCPU_OUT_0_MSB, ADDR8(dft_result.state.sum));
+    iowr(VCPU_OUT_0_LSB, (uint32_t)lime_Result_Success);
 }
 
 static inline void adc_dma_complete(uint16_t pipe) {
@@ -582,10 +584,8 @@ void rx_pipe_process(uint16_t pipe) {
         rx_pipe[pipe].in_gap = false;
         switch (rx_pipe[pipe].work_path) {
         case RX_WORK_DFT:
-            rx_qec_correction(adc->channel, completed_buffer, completed_buffer, ADC_DMEM_LINES_COUNT, 0);
-            if (rx_work_to_dft(pipe, completed_buffer))
-                return; // lane stopped, don't enqueue the ADC again
-            break;
+            rx_work_to_dft(pipe, completed_buffer);
+            return; // lane stopped, don't enqueue the ADC again
         case RX_WORK_DDR:
         default:
             rx_work_to_ddr(pipe, adc->channel, completed_buffer, buffer_time);
@@ -699,27 +699,26 @@ void rx_lane_stop(uint16_t pipe) {
 }
 
 int rx_dft_start(e_rx_channel channel, int32_t fcw) {
-    if (channel > VSPA_RX1)
-        return lime_Result_InvalidValue;
-
-    rx_dft.channel = channel;
-    rx_dft.fcw = fcw;
-
     const uint16_t pipe = 0;
+    rx_lane_stop(pipe); // the channel it was streaming, the select below only resets the new one
+    const int status = rx_select_channel(pipe, channel); // also resets the pipe
+    if (status != lime_Result_Success)
+        return status;
     rx_pipe[pipe].work_path = RX_WORK_DFT;
-    rx_select_channel(pipe, (e_rx_channel)rx_dft.channel);
-    rx_lane_prime(pipe);
 
+    const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
+    rx_dft_fcw = fcw >> cfg->oversample_exponent; // adjust for host side expected sample rate
+    memset16(&dft_result, 0, sizeof(dft_result));
+    rx_dft_pending = true;
+
+    timer_wait_done(); // the reset's rx_allowed write has to land before the FIFO is enabled, see rx_restart()
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
     initial_adc_enq(afe);
 
     // give Rx enough delay, so that Tx samples would be transmitted with updated QEC values
-    dft_result.start_phytime = phytime_now() + (2 * ADC_XFER_SAMPLE_COUNT + 128);
-    timer_trig_schedule_async(afe->config->phytimer_id, ePhyTimerComparatorOut1, dft_result.start_phytime);
-
-    rx_dft.fcw >>= rx_channel_cfg[rx_dft.channel].oversample_exponent; // adjust for host side expected sample rate
-    rx_dft.buffers_left = RX_DFT_BUFFER_COUNT;
-    memset16(hann_terms, 0, sizeof(hann_terms));
+    const uint32_t start_phytime = phytime_now() + (2 * RX_DFT_SIZE + 128);
+    timer_trig_schedule_async(afe->config->phytimer_id, ePhyTimerComparatorOut1, start_phytime);
+    dft_result.phase_origin = start_phytime - ((RX_DFT_SIZE / 2) >> cfg->clock_divider_disabled);
 
     return lime_Result_Success;
 }
