@@ -62,9 +62,12 @@ IPPU_DRAM_start = 0x4000;
 IPPU_DRAMSize = (16*1024);
 IPPU_TopMemAddress    		= 0x8000;
 
+// The stack starts on the first DMEM line after the data and grows up to the end of the VCPU DMEM, so it gets all the
+// memory that the data leaves. An overflow would write into the ADC buffers at the start of the IPPU DMEM.
+// StackSize is the least it needs, in bytes. The linker's stack effect (-enable-stack-effect, in the .map) is in half
+// words: main_go's 704 are 1408 bytes. The high rate build needs 2176 bytes, when a Tx burst restarts a gated Rx.
 HeapSize   = 0x00000;
-StackSize  = 1024 ;
-StackStart = VCPU_TopMemAddress - align((StackSize + HeapSize), DMEM_Line_Size);
+StackSize  = 1536 ;
 
 DDR_CODE_OVERLAY_Start		= 0x20000000;	// start address of the code sections for overlays
 DDR_DATA_OVERLAY_Start		= 0x30000000;	// start address of the data sections for overlays
@@ -99,7 +102,7 @@ unit private (*){
 		vcpu_dram_to_overlay_1 	("rw") 6 : org = DDR_DATA_OVERLAY_Start;
 		vcpu_dram_to_overlay_2 	("rw") 6 : AFTER(vcpu_dram_to_overlay_1);
 		
-		memory_stack_and_heap 	("rw") 1 : org = StackStart , len = StackSize + HeapSize;
+		memory_stack_and_heap 	("rw") 1 : AFTER(.vdram);
 	}
 	
 	SECTIONS {
@@ -167,8 +170,8 @@ __heap = endof("stack_and_heap") & 0xFFFFFF;
 _heap = __heap;
 __stack = originof("stack_and_heap") & 0xFFFFFF;
 _stack = originof("stack_and_heap") & 0xFFFFFF;
-___stack_size = StackSize;
+___stack_size = VCPU_TopMemAddress - _stack; // bytes, code gets it in half words
 ___pram_size = ___pram_limit - ___pram_start;
 
-ASSERT(__DRAM_END < StackStart, "Stack overflow");
+ASSERT(___stack_size >= StackSize, "Stack overflow");
 
