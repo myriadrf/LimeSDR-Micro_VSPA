@@ -30,10 +30,9 @@ struct VSPA_Stats vspa_core_stats;
 
 // The LSB write sends the message. Two 32-bit writes: 64-bit arithmetic on the words is large, and MAKEDWORD() of a
 // variable MSB puts it in both words.
-static inline void MBoxPost(int16_t mbox, uint32_t msb, uint32_t lsb) {
-    const uint16_t reg = VCPU_OUT_0_MSB + mbox * (VCPU_OUT_1_MSB - VCPU_OUT_0_MSB);
-    iowr(reg, msb);
-    iowr(reg + 1, lsb);
+static inline void MBoxPost(uint32_t msb, uint32_t lsb) {
+    iowr(VCPU_OUT_0_MSB, msb);
+    iowr(VCPU_OUT_0_LSB, lsb);
 }
 
 static void HandleCommandFlags(void) {
@@ -115,7 +114,7 @@ static void clean_state(void) {
 }
 
 static inline __attribute__((noreturn)) void SwReset(void) __noreturn {
-    host_mbox0_post(MAKEDWORD(0x0, 0x1));
+    MBoxPost(0x0, 0x1);
     clean_state();
     __fnop();
     __fnop();
@@ -139,9 +138,7 @@ static inline void stream_start_now(uint32_t phytime, bool specific_time) {
     rx_stream_started();
 }
 
-void HandleCommand(uint64_t msg64, int16_t mbox) {
-    const uint32_t msg_msb = HIWORD(msg64);
-    const uint32_t msg_lsb = LOWORD(msg64);
+void HandleCommand(uint32_t msg_msb, uint32_t msg_lsb) {
     const mbox_opc_e op_code = (mbox_opc_e)(msg_msb >> 24);
     // the reply
     uint32_t value = 0;
@@ -213,17 +210,18 @@ void HandleCommand(uint64_t msg64, int16_t mbox) {
         status = lime_Result_InvalidValue;
         break;
     }
-    MBoxPost(mbox, value, (uint32_t)status);
+    MBoxPost(value, (uint32_t)status);
 }
 
+// Only mailbox 0 is used, mailbox 1 is not serviced and does not raise GO events
 static inline void ProcessMBox(void) {
     if (vspa_mbox0_is_valid()) // message from Host
     {
-        HandleCommand(host_mbox0_read(), 0);
-    }
-    if (vspa_mbox1_is_valid()) // message from Arm M4
-    {
-        HandleCommand(host_mbox1_read(), 1);
+        const uint32_t msb = iord(VCPU_IN_0_MSB);
+        const uint32_t lsb = iord(VCPU_IN_0_LSB);
+        __fnop(); // 1-cycle delay between read and clear, as in host_mbox0_read()
+        host_mbox0_clear();
+        HandleCommand(msb, lsb);
     }
 }
 
@@ -279,7 +277,7 @@ __attribute__((noreturn)) void main_go(void) {
         }
     }
 
-    if (ctrl & (CONTROL_GO_REASON_HOST_SENT_MSG0 | CONTROL_GO_REASON_HOST_SENT_MSG1)) {
+    if (ctrl & CONTROL_GO_REASON_HOST_SENT_MSG0) {
         TRACE_START_DURATION(t2);
         ProcessMBox();
         TRACE_DURATION(T_MBOX, 1, t2);
@@ -328,8 +326,7 @@ __attribute__((noreturn)) void main(void) {
     // must clear host_go, only VCPU can clear it. If not cleared VSPA will be stuck in "bootloop".
     // Clearing of host_go indicates to host that VSPA has completed bootup.
     iowr(CONTROL, 0x0F000001 | (1 << 11),
-         0x0 | (1 << 25) // host msg1 go
-             | (1 << 24) // host msg0 go
+         0x0 | (1 << 24) // host msg0 go
              | (1 << 11) // host to vcpu flags0 go
              | (1 << 0) // clear host_go
     );
