@@ -47,8 +47,13 @@ typedef struct AXIQ_Config {
     uint16_t sr_index;
 } axiq_config_t;
 
-#define AXIQ_CONFIG_RX(fifo_addr, dma_ch, timer, fifo) \
-    { DMAC_FIFO_HS | DMAC_RDC | (dma_ch), fifo_addr, dma_ch, timer }
+// The static equivalent of rx_axiq_fill_config(), channel: 0-3 for RO0, RO1, RX0, RX1
+#define AXIQ_CONFIG_RX(channel)                                                                                               \
+    {                                                                                                                         \
+        DMAC_FIFO_HS | DMAC_RDC | (RO0_ADC_RD_DMA_CHANNEL + (channel)), RO0_AXI_FIFO_ADDR + (channel) * 0x1000,               \
+            RO0_ADC_RD_DMA_CHANNEL + (channel), PHY_TIMER_COMP_CH1_RX_ALLOWED + (channel), AXIQ_CR_SHIFT_RX0 + (channel) * 8, \
+            AXIQ_CR0, AXIQ_SR_SHIFT_RX0 + (channel) * 4, AXIQ_SR0                                                             \
+    }
 #define AXIQ_CONFIG_TX(fifo_addr, dma_ch, timer, fifo) \
     { DMAC_FIFO_HS | DMAC_WRC | (dma_ch), fifo_addr, dma_ch, timer, AXIQ_CR_SHIFT_TX0, AXIQ_CR3, AXIQ_SR_SHIFT_TX0, AXIQ_SR1 }
 

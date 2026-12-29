@@ -37,7 +37,7 @@
 
 extern uint32_t stream_origin_phyticks;
 // QEC output gain, power of 2 exponent: when user sample format is only 12bit full scale, upscale to 16bits full scale
-static int16_t tx_format_gain_log2[TX_PIPE_COUNT];
+static int16_t tx_format_gain_log2[TX_PIPE_COUNT]; // 0: IQ_SAMPLE_FORMAT_I16
 
 static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 #define TX_LATE_TCD_DROP_MAX 64 // late TCDs dropped per call, bounds the time spent away from the main loop
@@ -75,7 +75,7 @@ tone_state_t tx_tone_state[TX_PIPE_COUNT] = { {
 } };
 
 #if TX_PIPE_COUNT > 1
-#error "add tx_axiq_configs[] and tx_dac[] initializers for the extra pipes"
+#error "add tx_axiq_configs[], tx_dac[], tx_ddr[] and tx_hdma[] initializers for the extra pipes"
 #endif
 axiq_config_t tx_axiq_configs[TX_PIPE_COUNT] = {
     AXIQ_CONFIG_TX(TX0_AXI_FIFO_ADDR, TX_DAC_WR_DMA_CHANNEL, PHY_TIMER_COMP_CH5_TX_ALLOWED, AXIQ_FIFO_TX0),
@@ -83,12 +83,24 @@ axiq_config_t tx_axiq_configs[TX_PIPE_COUNT] = {
 dac_pipeline_t tx_dac[TX_PIPE_COUNT] = {
     { .afe.base_buffer = dac_buffer[0], .afe.config = &tx_axiq_configs[0] },
 };
-tx_ddr_pipeline_t tx_ddr[TX_PIPE_COUNT];
+tx_ddr_pipeline_t tx_ddr[TX_PIPE_COUNT] = {
+    { .ddr.base_buffer = ddr_read_buffer[0] },
+};
 tx_pipeline_t tx_pipe[TX_PIPE_COUNT];
-vspa_dma_hif_t tx_hdma[TX_PIPE_COUNT];
+vspa_dma_hif_t tx_hdma[TX_PIPE_COUNT] = {
+    { .htv_tcd_pending_flag_mask = HTV_SIGNAL_TXLANE0_TCD_PENDING, .vth_tcd_done_flag_mask = VTH_SIGNAL_TXLANE0_TCD_DONE },
+};
 
 struct PipeStats tx_stats;
-tx_tdd_config_t tx_tdd;
+// Written by host through the features map (VSPA_MMAP_TX_TDD_CONFIG)
+tx_tdd_config_t tx_tdd = {
+    .dac_allowed = 0, //-33; // over analog loopback there is 33 samples delay RxT0 = TxT33
+    // don't change RF switch until configured which values should be used
+    .rf_sw_on_comparator_out = ePhyTimerComparatorOut1,
+    .rf_sw_off_comparator_out = ePhyTimerComparatorOut0,
+    .pa_on_comparator_out = ePhyTimerComparatorOut1,
+    .pa_off_comparator_out = ePhyTimerComparatorOut0,
+};
 
 // Transmission window end diagnostics (host-readable in DMEM)
 struct TxWindowStats {
@@ -280,7 +292,6 @@ static void tx_host_dma_reset(uint16_t pipe) {
 static void tx_ddr_reset(uint16_t pipe) {
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     timer_trig_immediate_async(PHY_TIMER_COMP_VSPA_GO_1, ePhyTimerComparatorOut0);
-    tx->ddr.base_buffer = ddr_read_buffer[pipe];
 #if MAX_INTERPOLATION_EXPONENT > 0
     tx->ring_len = interpolation_needs_work_memory(tx_pipe_exponent(pipe)) ? TX_DDR_RING - TX_DDR_RING_INT_SLOTS : TX_DDR_RING;
 #else
@@ -612,7 +623,9 @@ static bool ddr_to_dac_buffer(uint16_t pipe) {
         // the burst's last DDR buffer, its first output
         if ((ddr_meta->flags & IQSTREAM_TRX_END) && tx->end_outputs_left == 0 && tx->ready_buffer_offset == 0)
             tx->end_outputs_left = tx_interpolation_end_outputs(exponent, ddr_meta->samples);
-        interpolate_work(&int_pipe[pipe], exponent, dac_dest, ddr_src + tx->ready_buffer_offset);
+        // work memory: the last ring slots, used only when interpolation_needs_work_memory()
+        interpolate_work(&int_pipe[pipe], exponent, dac_dest, ddr_src + tx->ready_buffer_offset,
+                         ddr_read_buffer[pipe] + (TX_DDR_RING - TX_DDR_RING_INT_SLOTS) * DDR_XFER_SAMPLE_COUNT);
         tx->ready_buffer_offset += interpolation_input_count(exponent);
         qec_src = dac_dest; // in place
         ddr_meta->phytime += dac_buffer_phyticks(dac);
@@ -816,34 +829,6 @@ void tx_ddr_complete(uint16_t pipe) {
     tx_initial_ddr_enque(pipe);
 
     TRACE_DURATION(T_DDR_RD_COMPLETE, DEFAULT_THREAD_ID, t1);
-}
-
-void transmitter_init(void) {
-    tx_tdd.dac_allowed = 0; //-33; // over analog loopback there is 33 samples delay RxT0 = TxT33
-    tx_tdd.pa_on_comparator_out = ePhyTimerComparatorOut1;
-    tx_tdd.pa_off_comparator_out = ePhyTimerComparatorOut0;
-
-    // don't change RF switch until configured which values should be used
-    tx_tdd.rf_sw_on_comparator_out = ePhyTimerComparatorOut1;
-    tx_tdd.rf_sw_off_comparator_out = ePhyTimerComparatorOut0;
-
-    for (uint16_t pipe = 0; pipe < TX_PIPE_COUNT; ++pipe) {
-        vspa_dma_hif_t *const dma_hif = &tx_hdma[pipe];
-        dma_hif->tcd_table.done = 0;
-        dma_hif->htv_tcd_pending_flag_mask = (HTV_SIGNAL_TXLANE0_TCD_PENDING << pipe);
-        dma_hif->vth_tcd_done_flag_mask = (VTH_SIGNAL_TXLANE0_TCD_DONE << pipe);
-        tcd_fifo_reset(&dma_hif->tcd_table);
-        clear_htv_signal(dma_hif->htv_tcd_pending_flag_mask);
-        tx_set_sample_format(pipe, IQ_SAMPLE_FORMAT_I16);
-    }
-
-#if MAX_INTERPOLATION_EXPONENT > 0
-    for (uint16_t pipe = 0; pipe < TX_PIPE_COUNT; ++pipe) {
-        // interpolator work memory: the last ring slots, used only when interpolation_needs_work_memory()
-        interpolation_setup(&int_pipe[pipe], ddr_read_buffer[pipe] + (TX_DDR_RING - TX_DDR_RING_INT_SLOTS) * DDR_XFER_SAMPLE_COUNT);
-    }
-#endif
-    tx_select_channel(0, VSPA_TX0);
 }
 
 int tx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {

@@ -38,8 +38,7 @@ typedef struct DDR_pipeline {
     meta_t meta[2];
 } ddr_pipeline_t;
 
-static void ddr_pipe_reset(ddr_pipeline_t *ddr, cfixed16_t *buffer) {
-    ddr->base_buffer = buffer;
+static void ddr_pipe_reset(ddr_pipeline_t *ddr) {
     ddr->count_dmac_enque = 0;
     ddr->count_dmac_complete = 0;
     ddr->buffers_consumed = 0;

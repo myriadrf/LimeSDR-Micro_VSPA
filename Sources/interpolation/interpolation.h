@@ -80,9 +80,7 @@ typedef struct InterpolatorCascade {
 typedef struct InterpolationPipeline {
     // cascade[0] is the only cascade up to INT_EXPONENT_PER_CASCADE, else it is the first (input side) one
     interpolator_cascade_t cascade[INT_CASCADES_COUNT];
-    uint16_t cascade_remaining; // samples of cascade_output not yet consumed by the last cascade
-    cfixed16_t *cascade_output; // first cascade output block (INT_CASCADE_BUFFER_COUNT), in work memory
-    cfixed16_t *scratch; // output of the intermediate stage within the last cascade (INT_SCRATCH_COUNT), in work memory
+    uint16_t cascade_remaining; // samples of the first cascade's output block not yet consumed by the last cascade
 } interpolation_pipeline_t;
 
 extern interpolation_pipeline_t int_pipe[TX_PIPE_COUNT] DMEM_LINES;
@@ -97,10 +95,6 @@ static inline uint16_t interpolation_input_count(uint16_t exponent) { return INT
 // outputs (2^exponent of them): the filters' history has to be flushed with zero input for this many outputs at a burst's end.
 uint16_t interpolation_tail_count(uint16_t exponent);
 
-// Places the work memory and clears the filters' state.
-// work: INT_WORK_MEMORY_COUNT samples, DMEM line aligned. Used only when interpolation_needs_work_memory(exponent).
-void interpolation_setup(interpolation_pipeline_t *pipe, cfixed16_t *work);
-
 // Clears the filters' state and drops the buffered intermediate samples, for a discontinuity in the input
 static inline void interpolation_clear(interpolation_pipeline_t *pipe) {
     // struct member special layout for single memset clearing
@@ -113,6 +107,8 @@ static inline void interpolation_clear(interpolation_pipeline_t *pipe) {
 // must pass successive input (src advanced by interpolation_input_count()), and with two cascades the first cascade reads
 // ahead up to INT_CASCADE_BUFFER_COUNT >> (exponent - INT_EXPONENT_PER_CASCADE) samples from src, so the input buffer
 // must be a whole multiple of that (512 samples DDR buffers are). Call interpolation_clear() when the input jumps.
-void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed16_t *dest, cfixed16_t *src);
+// work: INT_WORK_MEMORY_COUNT samples, DMEM line aligned, the same memory until interpolation_clear(). Used only when
+// interpolation_needs_work_memory(exponent).
+void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed16_t *dest, cfixed16_t *src, cfixed16_t *work);
 
 #endif // LIME_VSPA_INTERPOLATION_H

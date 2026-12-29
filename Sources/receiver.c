@@ -92,25 +92,36 @@ tone_state_t rx_generator[RX_PIPE_COUNT];
 struct PipeStats rx_stats[RX_PIPE_COUNT];
 
 dma_tcd_fifo_t rx_output_blocks[RX_PIPE_COUNT];
-vspa_dma_hif_t rx_hdma[RX_PIPE_COUNT];
+vspa_dma_hif_t rx_hdma[RX_PIPE_COUNT] = {
+    { .htv_tcd_pending_flag_mask = HTV_SIGNAL_RXLANE0_TCD_PENDING, .vth_tcd_done_flag_mask = VTH_SIGNAL_RXLANE0_TCD_DONE },
+#if RX_PIPE_COUNT > 1
+    { .htv_tcd_pending_flag_mask = HTV_SIGNAL_RXLANE1_TCD_PENDING, .vth_tcd_done_flag_mask = VTH_SIGNAL_RXLANE1_TCD_DONE },
+#endif
+};
 dma_tcd_t rx_wip_tcd[RX_PIPE_COUNT]; // working copy of input tcd, so the original could be recirculated.
 
-ddr_pipeline_t rx_ddr[RX_PIPE_COUNT];
+ddr_pipeline_t rx_ddr[RX_PIPE_COUNT] = {
+    { .base_buffer = ddr_write_buffer[0], .dma_channel = DDR_WR_DMA_CHANNEL_1 },
+#if RX_PIPE_COUNT > 1
+    { .base_buffer = ddr_write_buffer[1], .dma_channel = DDR_WR_DMA_CHANNEL_2 },
+#endif
+};
 rx_pipeline_t rx_pipe[RX_PIPE_COUNT];
 #if RX_PIPE_COUNT > 2
-#error "add rx_axiq_configs[] and rx_adc[] initializers for the extra pipes"
+#error "add rx_axiq_configs[], rx_adc[], rx_ddr[] and rx_hdma[] initializers for the extra pipes"
 #endif
-// Set on channel select. Defaults match receiver_init(): pipe N streams VSPA_RX0 + N
+// Set on channel select, by default pipe N streams VSPA_RX0 + N. There is no init at boot, and the host aborts the lanes
+// before it selects their channels, so the defaults have to be complete for axiq_pipe_reset().
 axiq_config_t rx_axiq_configs[RX_PIPE_COUNT] = {
-    AXIQ_CONFIG_RX(RX0_AXI_FIFO_ADDR, RX0_ADC_RD_DMA_CHANNEL, PHY_TIMER_COMP_CH3_RX_ALLOWED, AXIQ_FIFO_RX2),
+    AXIQ_CONFIG_RX(VSPA_RX0),
 #if RX_PIPE_COUNT > 1
-    AXIQ_CONFIG_RX(RX1_AXI_FIFO_ADDR, RX1_ADC_RD_DMA_CHANNEL, PHY_TIMER_COMP_CH4_RX_ALLOWED, AXIQ_FIFO_RX3),
+    AXIQ_CONFIG_RX(VSPA_RX1),
 #endif
 };
 adc_pipeline_t rx_adc[RX_PIPE_COUNT] = {
-    { .afe.base_buffer = adc_buffer[0], .afe.config = &rx_axiq_configs[0] },
+    { .afe.base_buffer = adc_buffer[0], .afe.config = &rx_axiq_configs[0], .channel = VSPA_RX0 },
 #if RX_PIPE_COUNT > 1
-    { .afe.base_buffer = adc_buffer[1], .afe.config = &rx_axiq_configs[1] },
+    { .afe.base_buffer = adc_buffer[1], .afe.config = &rx_axiq_configs[1], .channel = VSPA_RX1 },
 #endif
 };
 
@@ -243,9 +254,9 @@ static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
     adc->sampling = false;
 }
 
-static inline void rx_ddr_pipe_reset(uint16_t pipe, cfixed16_t *buffer) {
+static inline void rx_ddr_pipe_reset(uint16_t pipe) {
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
-    ddr_pipe_reset(ddr, buffer);
+    ddr_pipe_reset(ddr);
 
     rx_wip_tcd[pipe].size = 0;
     rx_wip_tcd[pipe].flags = 0;
@@ -274,16 +285,8 @@ int rx_select_channel(uint16_t pipe, e_rx_channel channel) {
     rx_axiq_fill_config(&rx_axiq_configs[pipe], channel);
     rx_adc_pipe_reset(&rx_adc[pipe]);
 
-    ddr_pipeline_t *const ddr = &rx_ddr[pipe];
-    ddr->dma_channel = DDR_WR_DMA_CHANNEL_1 + pipe;
-    rx_ddr_pipe_reset(pipe, ddr_write_buffer[pipe]);
-
-    vspa_dma_hif_t *const hdma = &rx_hdma[pipe];
-
-    hdma->htv_tcd_pending_flag_mask = (HTV_SIGNAL_RXLANE0_TCD_PENDING << pipe);
-    hdma->vth_tcd_done_flag_mask = (VTH_SIGNAL_RXLANE0_TCD_DONE << pipe);
-
-    clear_htv_signal(hdma->htv_tcd_pending_flag_mask);
+    rx_ddr_pipe_reset(pipe);
+    clear_htv_signal(rx_hdma[pipe].htv_tcd_pending_flag_mask);
     return lime_Result_Success;
 }
 
@@ -689,20 +692,13 @@ void rx_ddr_dma_complete(uint16_t pipe) {
     TRACE_DURATION(T_DDR_WR_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
-void receiver_init(void) {
-    for (uint16_t i = 0; i < RX_PIPE_COUNT; ++i) {
-        rx_select_channel(i, (e_rx_channel)(VSPA_RX0 + i));
-        rx_set_sample_format(i, IQ_SAMPLE_FORMAT_I16);
-    }
-}
-
 void rx_lane_prime(uint16_t pipe) {
     adc_pipeline_t *const adc = &rx_adc[pipe];
     const axiq_config_t *const axiq = rx_adc[pipe].afe.config;
     timer_trig_immediate_async(axiq->phytimer_id, ePhyTimerComparatorOut0);
 
     rx_adc_pipe_reset(adc);
-    rx_ddr_pipe_reset(pipe, ddr_write_buffer[pipe]);
+    rx_ddr_pipe_reset(pipe);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
     rx_dc_track_reset(pipe);
     rx_decimation_clear(pipe);

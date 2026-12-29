@@ -292,9 +292,6 @@ __attribute__((noreturn)) void main(void) {
 
     l1_trace_init();
 
-    receiver_init();
-    transmitter_init();
-
     iowr(EXT_GO_ENA, 0xFF, 0xFF); // enable exteral GO event
 
     const uint32_t irqen_bits = (1 << 4) | (1 << 2); // irqen_dma_cmp, irqen_flags0

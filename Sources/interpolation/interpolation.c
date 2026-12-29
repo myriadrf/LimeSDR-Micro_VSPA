@@ -75,20 +75,16 @@ uint16_t interpolation_tail_count(uint16_t exponent) {
     return tail;
 }
 
-void interpolation_setup(interpolation_pipeline_t *pipe, cfixed16_t *work) {
-    pipe->cascade_output = work;
-    pipe->scratch = work + INT_CASCADE_BUFFER_COUNT;
-    interpolation_clear(pipe);
-}
-
-void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed16_t *dest, cfixed16_t *src) {
+void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed16_t *dest, cfixed16_t *src, cfixed16_t *work) {
+    cfixed16_t *const cascade_output = work; // first cascade output block, INT_CASCADE_BUFFER_COUNT
+    cfixed16_t *const scratch = work + INT_CASCADE_BUFFER_COUNT; // the last cascade's intermediate stage, INT_SCRATCH_COUNT
 #if INT_CASCADES_COUNT > 1
     // redundant check, caller must ensure it needs interpolation
     // if (exponent == 0)
     //     return;
 
     if (exponent <= INT_EXPONENT_PER_CASCADE) {
-        interpolate_cascade(&pipe->cascade[0], dest, src, INT_OUTPUT_COUNT >> exponent, exponent, pipe->scratch);
+        interpolate_cascade(&pipe->cascade[0], dest, src, INT_OUTPUT_COUNT >> exponent, exponent, scratch);
         return;
     }
 
@@ -96,16 +92,16 @@ void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed1
         // The first cascade produces a whole block, which covers the following outputs as well. dest is not written until
         // the last cascade runs, so it holds the first cascade's intermediate stage (at most 128 samples).
         const uint16_t first_exponent = exponent - INT_EXPONENT_PER_CASCADE;
-        interpolate_cascade(&pipe->cascade[0], pipe->cascade_output, src, INT_CASCADE_BUFFER_COUNT >> first_exponent,
-                            first_exponent, dest);
+        interpolate_cascade(&pipe->cascade[0], cascade_output, src, INT_CASCADE_BUFFER_COUNT >> first_exponent, first_exponent,
+                            dest);
         pipe->cascade_remaining = INT_CASCADE_BUFFER_COUNT;
     }
 
     const uint16_t step_count = INT_OUTPUT_COUNT >> INT_EXPONENT_PER_CASCADE;
-    cfixed16_t *const block = pipe->cascade_output + (INT_CASCADE_BUFFER_COUNT - pipe->cascade_remaining);
-    interpolate_cascade(&pipe->cascade[1], dest, block, step_count, INT_EXPONENT_PER_CASCADE, pipe->scratch);
+    cfixed16_t *const block = cascade_output + (INT_CASCADE_BUFFER_COUNT - pipe->cascade_remaining);
+    interpolate_cascade(&pipe->cascade[1], dest, block, step_count, INT_EXPONENT_PER_CASCADE, scratch);
     pipe->cascade_remaining -= step_count;
 #else
-    interpolate_cascade(&pipe->cascade[0], dest, src, INT_OUTPUT_COUNT >> exponent, exponent, pipe->scratch);
+    interpolate_cascade(&pipe->cascade[0], dest, src, INT_OUTPUT_COUNT >> exponent, exponent, scratch);
 #endif
 }

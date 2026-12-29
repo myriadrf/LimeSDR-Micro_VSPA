@@ -103,8 +103,7 @@ typedef struct TxPipeline {
 extern tx_ddr_pipeline_t tx_ddr[TX_PIPE_COUNT];
 extern tone_state_t tx_tone_state[TX_PIPE_COUNT];
 
-void transmitter_init(void);
-// Streams the channel on the pipe
+// Streams the channel on the pipe. There is no init at boot: this, tx_lane_prime() and tx_tone_enable() reset what they use
 int tx_select_channel(uint16_t pipe, e_tx_channel channel);
 int tx_set_sample_format(uint16_t lane, iq_sample_format_e format);
 
