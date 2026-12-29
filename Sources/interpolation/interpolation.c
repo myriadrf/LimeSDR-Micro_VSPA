@@ -51,7 +51,10 @@ static void interpolate_cascade(interpolator_cascade_t *cas, cfixed16_t *dest, c
 
 uint16_t interpolation_tail_count(uint16_t exponent) {
     // stages in the order interpolate_work() runs them: the first cascade (if any), then the last one; x4 stages first
-    uint16_t cascade_exponents[2] = { 0, exponent };
+    // not an initializer: with a run time value in it the compiler clears the array with a library call, 176 bytes of PRAM
+    uint16_t cascade_exponents[2];
+    cascade_exponents[0] = 0;
+    cascade_exponents[1] = exponent;
 #if INT_CASCADES_COUNT > 1
     if (exponent > INT_EXPONENT_PER_CASCADE) {
         cascade_exponents[0] = exponent - INT_EXPONENT_PER_CASCADE;
