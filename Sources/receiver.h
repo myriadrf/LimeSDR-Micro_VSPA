@@ -37,9 +37,16 @@ typedef struct RxDDR_lane {
     uint16_t outputs_closed;
 } rx_pipeline_t;
 
+// 64-bit counter. Not an uint64_t: the compiler's 64-bit arithmetic takes much more PRAM than carries done by hand, and its
+// variable shifts are library calls.
+typedef struct {
+    uint32_t lsb;
+    uint32_t msb;
+} counter64_t;
+
 typedef struct ADC_lane {
     afe_pipeline_t afe;
-    uint64_t phyticks; // ADC sample time (phytime ticks since stream origin) of the next buffer to complete
+    counter64_t phyticks; // ADC sample time (phytime ticks since stream origin) of the next buffer to complete
     uint16_t channel; // e_rx_channel
     bool sampling; // rx_allowed is raised, or scheduled to be raised
 } adc_pipeline_t;

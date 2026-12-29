@@ -129,10 +129,30 @@ static inline void rx_decimation_clear(uint16_t pipe) {
 #endif
 }
 
-// Converts ADC sample time (phytime ticks since stream origin) into user facing timestamp (samples count after decimation).
+// Converts ADC sample time (phytime ticks since stream origin) of a DDR buffer's end into the user facing timestamp
+// (samples count after decimation) of its first sample.
 // With the ADC clock divider disabled, one PHY timer tick is two ADC samples.
-static inline uint64_t phyticks_to_ts(uint64_t phyticks, uint16_t oversample_exponent, uint16_t clock_divider_disabled) {
-    return (phyticks << clock_divider_disabled) >> oversample_exponent;
+static inline counter64_t ddr_buffer_timestamp(const counter64_t *end_phyticks, uint32_t start_delay, uint16_t oversample_exponent,
+                                               uint16_t clock_divider_disabled) {
+    uint32_t lsb = end_phyticks->lsb;
+    uint32_t msb = end_phyticks->msb;
+    if (lsb < start_delay)
+        --msb;
+    lsb -= start_delay;
+    if (clock_divider_disabled) {
+        msb = (msb << 1) | (lsb >> 31);
+        lsb <<= 1;
+    }
+    if (oversample_exponent) { // a shift by 32 is undefined
+        lsb = (lsb >> oversample_exponent) | (msb << (32 - oversample_exponent));
+        msb >>= oversample_exponent;
+    }
+    if (lsb < DDR_XFER_SAMPLE_COUNT)
+        --msb;
+    counter64_t timestamp;
+    timestamp.lsb = lsb - DDR_XFER_SAMPLE_COUNT;
+    timestamp.msb = msb;
+    return timestamp;
 }
 
 static inline void rx_wip_tcd_load(uint16_t pipe) {
@@ -218,7 +238,8 @@ static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
     rx_gated = false;
 #endif
     afe_pipe_reset(&adc->afe);
-    adc->phyticks = 0;
+    adc->phyticks.lsb = 0;
+    adc->phyticks.msb = 0;
     adc->sampling = false;
 }
 
@@ -296,7 +317,7 @@ static inline void initial_adc_enq(afe_pipeline_t *afe) {
 }
 
 // @param timestamp of the first sample in the buffer
-static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uint64_t timestamp) {
+static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, counter64_t timestamp) {
     TRACE_START_DURATION(t1);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
@@ -333,8 +354,8 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, uin
             rx->gap_flag_pending = false;
         }
         rx->wip_tcd_output->la9310_mem_address = tcd->la9310_mem_address;
-        rx->wip_tcd_output->timestamp_lsb = (uint32_t)timestamp;
-        rx->wip_tcd_output->timestamp_msb = (uint32_t)(timestamp >> 32);
+        rx->wip_tcd_output->timestamp_lsb = timestamp.lsb;
+        rx->wip_tcd_output->timestamp_msb = timestamp.msb;
     }
 
     tcd->la9310_mem_address += xfer_size;
@@ -378,8 +399,7 @@ static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
     const uint32_t align_mask = (1 << rx_pipe_exponent(pipe)) - 1;
     const uint32_t start_delay = rx_pipe[pipe].start_delay;
     // ADC sample time of the restart, if no samples would have been lost. Kept aside: resetting the pipe below zeroes it.
-    const uint64_t phyticks = adc->phyticks;
-    const uint32_t expected_phytime = stream_origin_phyticks + (uint32_t)phyticks;
+    const counter64_t phyticks = adc->phyticks;
 
     uint32_t start_phytime;
     // A restart after a Tx window follows a stopped ADC, there is nothing to resynchronise: only the comparator write
@@ -418,7 +438,13 @@ static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
             break;
     }
 
-    adc->phyticks = phyticks + (int32_t)(start_phytime - expected_phytime);
+    // The restart is within 2^31 ticks of the expected time, to either side of it
+    const uint32_t start_phyticks = start_phytime - stream_origin_phyticks;
+    const int32_t advance = (int32_t)(start_phyticks - phyticks.lsb);
+    adc->phyticks.msb = phyticks.msb + (advance >> 31);
+    if (start_phyticks < phyticks.lsb)
+        ++adc->phyticks.msb;
+    adc->phyticks.lsb = start_phyticks;
     adc->sampling = true;
     if (!gate)
         ++rx_stats[pipe].afe_drop;
@@ -429,14 +455,14 @@ static void rx_resync(uint16_t pipe) { rx_restart(pipe, false, RX_TX_GATING ? ph
 
 // Whether the ADC buffer that starts at buffer_time (ADC sample time since the stream origin) overlaps a Tx transmission
 // window widened by margin ticks at both ends
-static bool rx_buffer_in_tx_window(uint16_t pipe, uint64_t buffer_time, uint32_t margin) {
-    const uint32_t begin = stream_origin_phyticks + (uint32_t)buffer_time;
+static bool rx_buffer_in_tx_window(uint16_t pipe, uint32_t buffer_time, uint32_t margin) {
+    const uint32_t begin = stream_origin_phyticks + buffer_time;
     return tx_window_overlaps(begin - margin,
                               begin + (ADC_XFER_SAMPLE_COUNT >> rx_pipe_cfg(pipe)->clock_divider_disabled) + margin);
 }
 
 // DC offset tracking with an ADC buffer's corrected samples, unless it is on hold for a Tx window
-static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, int16_t gain_log2, uint64_t buffer_time) {
+static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, int16_t gain_log2, uint32_t buffer_time) {
     const uint16_t channel = rx_adc[pipe].channel;
     const vspa_qec_params_t *const qec = &rx_qec_params[channel];
     if (qec->dc_tracking_log2 && qec->dc_tracking_tx_hold && rx_buffer_in_tx_window(pipe, buffer_time, RX_DC_HOLD_MARGIN_TICKS))
@@ -445,7 +471,7 @@ static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, in
 }
 
 // @param buffer ADC buffer, not QEC corrected yet
-static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint64_t buffer_time) {
+static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint32_t buffer_time) {
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     cfixed16_t *const dest = ddr_next_enq_buffer(ddr);
@@ -484,9 +510,9 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
             rx_ddr_dma_complete(pipe);
         // The output buffer ends with the response to this ADC buffer's last samples. Timed from its end, as with two
         // decimation cascades the buffer's first output is produced several ADC buffers after its input arrived.
-        const uint16_t clock_divider_disabled = cfg->clock_divider_disabled;
-        const uint64_t end_phyticks = buffer_time + (ADC_XFER_SAMPLE_COUNT >> clock_divider_disabled) - rx->start_delay;
-        const uint64_t timestamp = phyticks_to_ts(end_phyticks, exponent, clock_divider_disabled) - DDR_XFER_SAMPLE_COUNT;
+        // phyticks was already advanced to the end of this ADC buffer, by adc_dma_complete().
+        const counter64_t timestamp =
+            ddr_buffer_timestamp(&rx_adc[pipe].phyticks, rx->start_delay, exponent, cfg->clock_divider_disabled);
         rx_lane_try_ddr_enqueue(pipe, dest, timestamp);
 #if MAX_DECIMATION_EXPONENT > 0
         decimate_output_consume(dec);
@@ -537,13 +563,16 @@ static inline void adc_dma_complete(uint16_t pipe) {
     ++afe->count_dmac_complete;
     ++rx_stats[pipe].afe_compl;
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
-    adc->phyticks += (ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled);
+    const uint32_t buffer_ticks = ADC_XFER_SAMPLE_COUNT >> cfg->clock_divider_disabled;
+    adc->phyticks.lsb += buffer_ticks;
+    if (adc->phyticks.lsb < buffer_ticks) // carry
+        ++adc->phyticks.msb;
     TRACE_DURATION(T_ADC_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
 // Half duplex: whether the ADC buffer that starts at buffer_time (ADC sample time since the stream origin) overlaps a Tx
 // transmission window. Gaps are whole ADC buffers, the ADC keeps sampling and its buffers keep their timing.
-static inline bool rx_half_duplex_gap(uint16_t pipe, uint64_t buffer_time) {
+static inline bool rx_half_duplex_gap(uint16_t pipe, uint32_t buffer_time) {
     return rx_pipe_cfg(pipe)->half_duplex && rx_buffer_in_tx_window(pipe, buffer_time, 0);
 }
 
@@ -585,7 +614,7 @@ void rx_pipe_process(uint16_t pipe) {
 
     // ADC buffers are ADC_XFER_SAMPLE_COUNT apart, not AXIQ_XFER_SAMPLES_COUNT like the DAC ones
     cfixed16_t *const completed_buffer = afe->base_buffer + (afe->count_dmac_complete & 0x1) * ADC_XFER_SAMPLE_COUNT;
-    const uint64_t buffer_time = adc->phyticks;
+    const uint32_t buffer_time = adc->phyticks.lsb;
 
     adc_dma_complete(pipe);
     if (axiq_fifo_errors(afe)) {
@@ -612,7 +641,7 @@ void rx_pipe_process(uint16_t pipe) {
         }
 #if RX_TX_GATING
         // The buffer being filled overlaps the Tx window: stop before it, the gap starts at its first sample
-        if (rx_pipe[pipe].work_path == RX_WORK_DDR && rx_half_duplex_gap(pipe, adc->phyticks)) {
+        if (rx_pipe[pipe].work_path == RX_WORK_DDR && rx_half_duplex_gap(pipe, adc->phyticks.lsb)) {
             rx_half_duplex_drop(pipe);
             if (rx_gate_stop(pipe))
                 return;
@@ -691,7 +720,8 @@ void rx_stream_start_delays(uint32_t rx_delay[]) {
 // Stream start raises each Rx lane's rx_allowed at stream_origin_phyticks + its start_delay
 void rx_stream_started(void) {
     for (int pipe = 0; pipe < RX_PIPE_COUNT; ++pipe) {
-        rx_adc[pipe].phyticks = rx_pipe[pipe].start_delay;
+        rx_adc[pipe].phyticks.lsb = rx_pipe[pipe].start_delay;
+        rx_adc[pipe].phyticks.msb = 0;
         rx_adc[pipe].sampling = true;
         rx_pipe[pipe].work_path = RX_WORK_DDR;
         rx_pipe[pipe].in_gap = false;
