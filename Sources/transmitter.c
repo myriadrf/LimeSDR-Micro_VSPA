@@ -850,55 +850,26 @@ static inline void tx_handle_dac_underrun(void) {
     const uint16_t pipe = 0;
     dac_pipeline_t *const dac = &tx_dac[pipe];
     ddr_pipeline_t *const ddr = &tx_ddr[pipe].ddr;
-    // Flush pending xfers and reset AXIQ fifo
     afe_pipeline_t *const afe = &dac->afe;
 
     tx_stats.afe_drop += afe_dac_buffers_in_use(afe);
     proxy.tx_drop += afe_dac_buffers_in_use(afe);
-    axiq_pipe_reset(afe);
-    // The aborted DAC transfers never complete: without clearing the counters the pipeline stays "full" and no further
-    // DDR buffer is moved to the DAC.
-    afe->count_dmac_enque = 0;
-    afe->count_dmac_complete = 0;
-    afe->buffers_prepared = 0;
-    // axiq_pipe_reset() leaves the Tx AXIQ FIFO disabled (falling edge = flush mode): enable it again, as
-    // tx_lane_prime() does, otherwise the restarted burst is never clocked out.
-    axiq_pipe_enable(dac->afe.config);
+    // Flush pending xfers and reset AXIQ fifo. Also clears the buffer counters: the aborted DAC transfers never complete,
+    // the pipeline would stay "full" and no further DDR buffer would be moved to the DAC.
+    afe_pipe_reset(afe);
+    // The reset leaves the Tx AXIQ FIFO disabled (falling edge = flush mode): enable it again, as tx_lane_prime() does,
+    // otherwise the restarted burst is never clocked out.
+    axiq_pipe_enable(afe->config);
 
     tx_window_abort(dac);
     dac->force_start = true;
 
-    // discard following buffers that would be late as a whole; the restart (force_start) begins at the first sample of
-    // the next one that is in time (dac_late_start())
-    tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
-    while (ddr_tx_buffers_ready(ddr) > 0) {
-        tx_meta_t *const ddr_meta = tx_ddr_current_ready_meta(tx);
-        // late when the end of its next DAC buffer is (with interpolation its phytime is that of its next DAC buffer)
-        const int32_t endAdvance = (ddr_meta->phytime + stream_origin_phyticks + dac_buffer_phyticks(dac)) - phytime_now();
-        if (endAdvance <= (int32_t)reschedule_time) {
-            // drop ddr buffer
-            ++tx_stats.dfe_drop;
-            ++proxy.tx_drop;
-            ++tx->ddr.buffers_consumed;
-            tx->consumed_slot = tx_ddr_next_slot(tx, tx->consumed_slot);
-            tx_lane_try_ddr_enqueue(pipe, true);
-            tx->ready_buffer_offset = 0;
-            tx->end_outputs_left = 0; // a dropped burst end needs no flush
-            tx_interpolation_clear(pipe); // samples buffered from the dropped buffer must not be output
-            TRACE_COUNTER(CNT_TX_DDR_READY, ddr_tx_buffers_ready(ddr));
-            continue;
-        }
-
-        ddr_to_dac_work(pipe);
-        if (tx_pipe_exponent(pipe) > 0) {
-            // one ddr can fill multiple dac buffers, unless the burst ended in the first
-            if (ddr_tx_buffers_ready(ddr) > 0)
-                ddr_to_dac_work(pipe);
-            TRACE_DURATION(T_DAC_AXIQ_RST, DEFAULT_THREAD_ID, t1);
-            return;
-        }
-        break;
-    }
+    // Restart (force_start) at the first sample that is in time: ddr_to_dac_work() drops the buffers that are late as a
+    // whole. They are not skipped here before processing them, which loses about 2 us less at 153.6 MS/s but takes 200 to
+    // 400 bytes of PRAM.
+    for (uint16_t i = 0; i < MAX_DMA_ENQ; ++i)
+        if (ddr_tx_buffers_ready(ddr) > 0)
+            ddr_to_dac_work(pipe);
     tx_initial_ddr_enque(pipe);
     TRACE_DURATION(T_DAC_AXIQ_RST, DEFAULT_THREAD_ID, t1);
 }
