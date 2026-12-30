@@ -104,11 +104,11 @@ tx_tdd_config_t tx_tdd = {
 
 // Transmission window end diagnostics (host-readable in DMEM)
 struct TxWindowStats {
-    uint32_t go1_ext; // windows closed by the GO_1 phytimer event
+    uint32_t closed; // windows closed after their END, by the GO_1 phytimer event except for go1_fallback of them
     uint32_t go1_fallback; // windows closed by the phytime check because no GO_1 event came
     uint32_t end_late; // END was already in the past when it was scheduled (the compare can never match)
     uint32_t phytmr_busy; // a raw phytimer DMA found the channel still busy after the timeout
-    uint32_t end_missed; // GO_1 came but Tx allowed was still high: the END compare did not fire, forced low
+    uint32_t end_missed; // window closed but Tx allowed was still high: the END compare did not fire, forced low
 } tx_window_stats;
 
 // Written by host through the features map (VSPA_CHANNEL_TX_CONFIG_ARRAY)
@@ -966,8 +966,6 @@ void host_submitted_tx_tcd(uint16_t pipe) {
     tx_initial_ddr_enque(pipe);
 }
 
-static void tx_window_closed(dac_pipeline_t *dac);
-
 // Close the window from the main loop (which runs on every Rx DMA completion) once the phytime passed its end, in case
 // no GO_1 event came (END scheduled too late, GO_1 not re-armed). Without it the next START waits for ever.
 static inline void tx_check_window_end(void) {
@@ -977,9 +975,7 @@ static inline void tx_check_window_end(void) {
     if ((int32_t)(phytime_now() - dac->end_go_phytime) < 0)
         return;
     ++tx_window_stats.go1_fallback;
-    dac_stop_immediate(); // the END compare may have been missed too: Tx allowed must be low before the next START
-    tx_window_closed(dac);
-    timer_trig_immediate_async(PHY_TIMER_COMP_VSPA_GO_1, ePhyTimerComparatorOut0); // disarm a GO_1 that may still come
+    tx_external_trigger(); // does the same as on GO_1, and disarms one that may still come
 }
 
 void tx_check_axiq_status(void) {
@@ -1015,12 +1011,13 @@ static void tx_window_closed(dac_pipeline_t *dac) {
     }
 }
 
+// The current transmission window's end has passed: on GO_1, or without it from tx_check_window_end()
 void tx_external_trigger(void) {
     dac_pipeline_t *const dac = &tx_dac[0];
     // Only a GO_1 that belongs to a scheduled END closes the window; a late one after the phytime check already
     // closed it must not end the following transmission.
     if (dac->in_progress && dac->end_scheduled) {
-        ++tx_window_stats.go1_ext;
+        ++tx_window_stats.closed;
         // GO_1 is scheduled after the END compare. If Tx allowed is still high here, the END compare did not fire
         // (the comparators match on equality only, and the END is scheduled just one or two DAC buffers ahead, so
         // its value can pass before the write completes). Without a falling edge the next START has no rising edge:
