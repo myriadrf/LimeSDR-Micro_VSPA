@@ -6,6 +6,7 @@
 #include "dmac.h"
 #include "dfe.h"
 #include "tone_generator.h"
+#include "nco_mixer.h"
 #include "l1-trace.h"
 
 #include "dma_common.h"
@@ -41,6 +42,9 @@
 extern uint32_t stream_origin_phyticks;
 // QEC output gain, power of 2 exponent: when user sample format is only 12bit full scale, upscale to 16bits full scale
 static int16_t tx_format_gain_log2[TX_PIPE_COUNT]; // 0: IQ_SAMPLE_FORMAT_I16
+
+// Index of the next sample for the NCO, for transmissions without timestamps
+static uint32_t tx_nco_next_index;
 
 static const uint32_t reschedule_time = DAC_XFER_SAMPLE_COUNT / 2;
 #define TX_LATE_TCD_DROP_MAX 64 // late TCDs dropped per call, bounds the time spent away from the main loop
@@ -585,6 +589,21 @@ static inline uint32_t tx_end_outputs(uint16_t exponent, uint16_t samples) {
 #endif
 }
 
+// Frequency shift of the samples that make a DAC buffer, in place, before their QEC correction. As in rx_nco_mix() the
+// phase follows from the samples' time, Rx and Tx NCOs of the same frequency keep their phase difference.
+static __noinline void tx_nco_mix(uint16_t pipe, cfixed16_t *samples, const tx_meta_t *dac_meta) {
+    pipe = TX_PIPE_INDEX(pipe);
+    const dac_pipeline_t *const dac = &tx_dac[pipe];
+    const int32_t freq = host_config.tx_nco_freq[dac->channel]; // read once, the host may write it at any time
+    if (freq == 0)
+        return;
+    // Without timestamps the buffer's phytime is not known yet: continue from the previous buffer
+    if (dac_meta->flags & IQSTREAM_HAS_TIMESTAMP)
+        tx_nco_next_index = (dac_meta->phytime + tx_channel_cfg[dac->channel].delay_phyticks) << dac->tick_shift;
+    nco_mix(samples, DAC_DMEM_LINES_COUNT, freq, tx_nco_next_index);
+    tx_nco_next_index += DAC_XFER_SAMPLE_COUNT;
+}
+
 // Makes the next DAC buffer from the DDR ring and enqueues it.
 // @return false if it was a late START and was dropped
 static bool ddr_to_dac_buffer(uint16_t pipe) {
@@ -603,7 +622,7 @@ static bool ddr_to_dac_buffer(uint16_t pipe) {
     dac_meta->phytime = ddr_meta->phytime;
     dac_meta->first = 0;
     dac_meta->samples = DAC_XFER_SAMPLE_COUNT;
-    const cfixed16_t *qec_src = ddr_src;
+    cfixed16_t *qec_src = ddr_src; // without interpolation a DDR buffer makes one DAC buffer, it can be changed in place
     bool consumed = true;
 
     bool flush = false;
@@ -643,6 +662,7 @@ static bool ddr_to_dac_buffer(uint16_t pipe) {
         ddr_meta->flags &= ~IQSTREAM_TRX_START;
         ddr_meta->phytime += dac_buffer_phyticks(dac);
     }
+    tx_nco_mix(pipe, qec_src, dac_meta);
     tx_qec_correction(dac->channel, dac_dest, qec_src, DAC_DMEM_LINES_COUNT, tx_format_gain_log2[pipe]);
     // From when it is enqueued until the burst starts, the DAC outputs the burst's first sample
     if (dac_meta->flags & IQSTREAM_TRX_START)

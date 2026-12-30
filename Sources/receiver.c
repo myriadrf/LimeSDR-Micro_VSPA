@@ -16,6 +16,7 @@
 #include "proxy_data.h"
 #include "host_config.h"
 #include "nco_correlator.h"
+#include "nco_mixer.h"
 #if MAX_DECIMATION_EXPONENT > 0
 #include "decimation/decimation.h"
 #else
@@ -469,6 +470,18 @@ static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, in
     rx_dc_track(pipe, channel, samples, ADC_DMEM_LINES_COUNT, gain_log2);
 }
 
+// Frequency shift of an ADC buffer's corrected samples, in place. Counts the mixer's samples from stream timestamp 0, so
+// the phase needs no state and stays right over lost samples and gaps.
+// @param buffer_time ADC sample time of the buffer's start, since the stream origin
+static __noinline void rx_nco_mix(uint16_t pipe, cfixed16_t *samples, uint32_t buffer_time) {
+    pipe = RX_PIPE_INDEX(pipe);
+    const int32_t freq = host_config.rx_nco_freq[rx_adc[pipe].channel]; // read once, the host may write it at any time
+    if (freq == 0)
+        return;
+    nco_mix(samples, ADC_DMEM_LINES_COUNT, freq,
+            (buffer_time - rx_pipe[pipe].start_delay) << rx_pipe_cfg(pipe)->clock_divider_disabled);
+}
+
 // @param buffer ADC buffer, not QEC corrected yet
 static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint32_t buffer_time) {
     pipe = RX_PIPE_INDEX(pipe);
@@ -486,6 +499,7 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     cfixed16_t *const corrected = exponent ? buffer : dest;
     rx_qec_correction(channel, corrected, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
     rx_dc_update(pipe, corrected, rx_format_gain_log2[pipe], buffer_time);
+    rx_nco_mix(pipe, corrected, buffer_time);
     if (exponent)
         decimate_work(dec, exponent, dest + dec->samples_produced, buffer, ADC_XFER_SAMPLE_COUNT);
     else
@@ -496,12 +510,14 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
     const uint16_t exponent = 0;
     rx_qec_correction(channel, buffer, buffer, ADC_DMEM_LINES_COUNT, 0);
     rx_dc_update(pipe, buffer, 0, buffer_time);
+    rx_nco_mix(pipe, buffer, buffer_time);
     comp16_12b((unsigned short *)dest, (unsigned short *)buffer, 1);
     const bool output_ready = true;
 #else
     const uint16_t exponent = 0;
     rx_qec_correction(channel, dest, buffer, ADC_DMEM_LINES_COUNT, rx_format_gain_log2[pipe]);
     rx_dc_update(pipe, dest, rx_format_gain_log2[pipe], buffer_time);
+    rx_nco_mix(pipe, dest, buffer_time);
     const bool output_ready = true;
 #endif
 

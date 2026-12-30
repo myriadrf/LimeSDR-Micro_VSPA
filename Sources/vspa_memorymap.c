@@ -31,6 +31,7 @@ const fw_config_t fw_info = {
     .pipe_config = 1,
     .rx_channel_count = RX_CHANNEL_COUNT,
     .tx_channel_count = TX_CHANNEL_COUNT,
+    .nco = 1,
 };
 
 volatile vspa_host_config_t host_config = {
@@ -38,6 +39,9 @@ volatile vspa_host_config_t host_config = {
 };
 #if RX_PIPE_COUNT > VSPA_HOST_CONFIG_RX_PIPES
 #error "vspa_host_config_t has too few Rx pipes"
+#endif
+#if RX_CHANNEL_COUNT > VSPA_HOST_CONFIG_RX_CHANNELS || TX_CHANNEL_COUNT > VSPA_HOST_CONFIG_TX_CHANNELS
+#error "vspa_host_config_t has too few channels"
 #endif
 
 // table of memory locations that can be discovered by software and interacted directly

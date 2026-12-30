@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright 2016 - 2025 NXP Semiconductors
+// Copyright 2026 Lime Microsystems
+
+// Based on mixer_asm of NXP's la931x_vspa_common
+
+#include "vspa.h"
+
+    .section .text.nco_mix
+
+// void nco_mix(cfixed16_t *samples, uint16_t dmem_lines, int32_t freq_ctrl_word, uint32_t sample_index);
+//
+// Mixes dmem_lines DMEM lines (32 complex samples each) with the hardware NCO, in place:
+//
+//   x[n] *= exp(j * 2pi * freq_ctrl_word * (sample_index + n) / 2^32)
+//
+// Uses no stack and writes only to [samples, samples + dmem_lines). Reads up to 4 lines past them, ignoring the values.
+//
+// Arguments:
+// a0: samples, must be DMEM line aligned
+// g0: dmem_lines, must not be 0 (the hardware loop treats a count of 0 as 65536)
+// g1: freq_ctrl_word
+// g2: sample_index
+//
+// Clobbers: a0, a1, g1, g2, R0, R4, R5, VRA pointers, source modes, precision, NCO registers.
+//
+// VRA layout:
+// R0:      input line
+// R4, R5:  output lines. Two lines are used so that one can be stored while the other is being written.
+//
+// rS0: {0, 0.5}, incr 0.5
+// rV:  {4, 4.5, 5, 5.5}, incr 0.5
+// rSt: {4, 5}, incr 1
+    .global _nco_mix
+    .type _nco_mix, @function
+    .size _nco_mix, _nco_mix_end - _nco_mix
+_nco_mix:
+    // The setup overlaps the filling of the pipeline: this runs for every converter buffer.
+    set.prec half_fixed, single, single, single, half_fixed; // must precede set.nco, NCO output is single precision only
+    xor g1, g1, -1;                                 // negate: nco_freq = f generates exp(-j*2pi*f*n/2^32), see
+                                                    // nco_correlator.sx
+    set.nco normal, 0x1, 0;                         // "normal" = 16 complex samples per "rd S1"; clears nco_phase
+    add g1, +1;
+    clr.VRA;
+
+    // ld.laddr to ld.normal takes 3 cycles, "rd" reaches cmad after 2 cycles, and cmad reaches wr after 4 cycles.
+    // nco_freq has to be set 4 cycles and nco_phase 3 cycles before the first "rd S1".
+    // The first store is 3 cycles after the first wr, by which point R4 is complete.
+    mvB a1, a0;                                     // a1 = output
+    ld.laddr [a0]+1;    mv nco_freq, g1;
+    set.VRAincr rS0, _VRH;  mv nco_phase, g2;       // swaps g2 with the phase accumulator, which counts samples
+    ld.laddr [a0]+1;
+                        ld.normal R0;                                   set.VRArange1 rS0, 0, _VRH;
+    ld.laddr [a0]+1;                    rd S0;  rd S1;  rd S2;          set.Smode S0hlinecplx, S1nco, S2zeros;
+                        ld.normal R0;   rd S0;  rd S1;                  set.VRAincr rSt, 1;
+    ld.laddr [a0]+1;                    rd S0;  rd S1;          cmad;   set.VRAptr rSt, 4;
+                        ld.normal R0;   rd S0;  rd S1;          cmad;   set.VRAincr rV, _VRH;   setB.loop g0, NCO_MIX_LOOP_START, NCO_MIX_LOOP_END;
+    ld.laddr [a0]+1;                    rd S0;  rd S1;          cmad;   set.VRAptr rV, 4*_VR;
+                        ld.normal R0;   rd S0;  rd S1;          cmad;   set.VRArange1 rV, 4*_VR, 5*_VR+_VRH;
+    ld.laddr [a0]+1;                    rd S0;  rd S1;          cmad;   wr.hlinecplx;
+                        ld.normal R0;   rd S0;  rd S1;          cmad;   wr.hlinecplx;   set.VRArange1 rSt, 4, 5;
+NCO_MIX_LOOP_START:
+    ld.laddr [a0]+1;                    rd S0;  rd S1;          cmad;   wr.hlinecplx;   loop_begin;
+NCO_MIX_LOOP_END:
+    st.laddr [a1]+1;    ld.normal R0;   rd S0;  rd S1;          cmad;   wr.hlinecplx;   loop_end;
+
+    rts;
+    nop;
+    nop;
+_nco_mix_end:

@@ -22,6 +22,7 @@ set(COMMON_IQPLAYER_SOURCE
     proxy_data.c
     tdd.c
     nco_correlator.sx
+    nco_mixer.sx
     tone_generator.sx
 )
 
@@ -29,6 +30,7 @@ set(COMMON_IQPLAYER_SOURCE
 set_source_files_properties(
     crt0.s
     nco_correlator.sx
+    nco_mixer.sx
     tone_generator.sx
     PROPERTIES LANGUAGE C
 )
