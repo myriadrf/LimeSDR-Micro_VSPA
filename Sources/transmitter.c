@@ -313,19 +313,13 @@ static void tx_ddr_reset(uint16_t pipe) {
 int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
     if (pipe >= TX_PIPE_COUNT || channel >= TX_CHANNEL_COUNT)
         return lime_Result_InvalidValue;
-    memset16(&tx_stats, 0, sizeof(tx_stats));
-    tx_dac[pipe].channel = channel;
-
     // VSPA_TX0 is the only Tx channel, its AXIQ config is fixed
-    tx_dac_reset(&tx_dac[pipe]);
+    tx_dac[pipe].channel = channel;
 #if TX_CHANNEL_COUNT > 1
     // DAC DMA allowed comparator of the channel. The schedule table is shared, which is fine while there is one pipe.
     const uint16_t dac_allowed = tx_dac[pipe].afe.config->phytimer_id;
     tx_tdd_set_dac_allowed_comparator(dac_allowed);
 #endif
-
-    tx_ddr_reset(pipe);
-    tx_host_dma_reset(pipe);
     return lime_Result_Success;
 }
 

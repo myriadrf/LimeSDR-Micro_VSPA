@@ -283,10 +283,6 @@ int rx_select_channel(uint16_t pipe, e_rx_channel channel) {
     adc->channel = channel;
 
     rx_axiq_fill_config(&rx_axiq_configs[pipe], channel);
-    rx_adc_pipe_reset(&rx_adc[pipe]);
-
-    rx_ddr_pipe_reset(pipe);
-    clear_htv_signal(rx_hdma[pipe].htv_tcd_pending_flag_mask);
     return lime_Result_Success;
 }
 
@@ -693,11 +689,7 @@ void rx_ddr_dma_complete(uint16_t pipe) {
 }
 
 void rx_lane_prime(uint16_t pipe) {
-    adc_pipeline_t *const adc = &rx_adc[pipe];
-    const axiq_config_t *const axiq = rx_adc[pipe].afe.config;
-    timer_trig_immediate_async(axiq->phytimer_id, ePhyTimerComparatorOut0);
-
-    rx_adc_pipe_reset(adc);
+    rx_adc_pipe_reset(&rx_adc[pipe]);
     rx_ddr_pipe_reset(pipe);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
     rx_dc_track_reset(pipe);
@@ -746,10 +738,11 @@ void rx_lane_stop(uint16_t pipe) {
 
 int rx_dft_start(e_rx_channel channel, int32_t fcw) {
     const uint16_t pipe = 0;
-    rx_lane_stop(pipe); // the channel it was streaming, the select below only resets the new one
-    const int status = rx_select_channel(pipe, channel); // also resets the pipe
+    rx_lane_stop(pipe); // the channel it was streaming, the prime below only resets the new one
+    const int status = rx_select_channel(pipe, channel);
     if (status != lime_Result_Success)
         return status;
+    rx_lane_prime(pipe);
     rx_pipe[pipe].work_path = RX_WORK_DFT;
 
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);
