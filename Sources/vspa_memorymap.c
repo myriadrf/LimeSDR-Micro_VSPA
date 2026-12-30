@@ -20,6 +20,7 @@ extern uint32_t stream_origin_phyticks;
 const fw_config_t fw_info = {
     .rx_pipe_count = RX_PIPE_COUNT,
     .tx_pipe_count = TX_PIPE_COUNT,
+    .tx_idle_zero = 1,
     .max_decimation_exponent = MAX_DECIMATION_EXPONENT,
     .max_interpolation_exponent = MAX_INTERPOLATION_EXPONENT,
     .channel_delay = 1,

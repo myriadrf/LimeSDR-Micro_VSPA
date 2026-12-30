@@ -72,9 +72,10 @@ typedef struct TxDDR_lane {
     uint8_t cpl_slot; // ring slot of the next DDR read to complete (count_dmac_complete mod ring_len)
     uint8_t consumed_slot; // ring slot of the oldest ready buffer (buffers_consumed mod ring_len)
     uint8_t ring_len; // slots in use, TX_DDR_RING or less when the interpolator takes slots as its work memory
-    // Interpolated outputs the burst still needs from its last DDR buffer: its samples' outputs plus the interpolator's
-    // tail, which flushes the samples held in the filters' history. Non-zero from that buffer's first DAC buffer until its
-    // last; while the outputs go on past the buffer's input, the buffer stays the current ready buffer, zeroed as input.
+    // DAC samples the burst still needs from its last DDR buffer: its samples' outputs, the interpolator's tail, which
+    // flushes the samples held in the filters' history, and zeros for the AXIQ FIFO (tx_end_outputs()). Non-zero from that buffer's
+    // first DAC buffer until its last; while the outputs go on past the buffer's input, the buffer stays the current ready buffer,
+    // zeroed as input.
     uint32_t end_outputs_left;
 } tx_ddr_pipeline_t;
 

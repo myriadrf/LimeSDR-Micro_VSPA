@@ -33,6 +33,8 @@
 // default threshold. 64 samples are also whole DMEM lines and whole phytimer ticks when one tick is two samples.
 #define DAC_XFER_GRANULE (TX_DAC_FIFO_BEAT_COUNT * 4)
 
+#define DAC_FIFO_SAMPLE_COUNT (2 * DAC_XFER_GRANULE)
+
 #define DDR_XFER_SAMPLE_COUNT AXIQ_XFER_SAMPLES_COUNT
 #define DDR_XFER_SIZE_BYTES (DDR_XFER_SAMPLE_COUNT * 4)
 
@@ -382,12 +384,8 @@ void tx_lane_try_ddr_enqueue(uint16_t pipe, bool vcpu_trig) {
 
     cfixed16_t *const dest = tx_ddr_next_enq_buffer(tx);
     uint32_t xfer_size = DDR_XFER_SIZE_BYTES;
-    if (tcd->size < DDR_XFER_SIZE_BYTES) {
+    if (tcd->size < DDR_XFER_SIZE_BYTES)
         xfer_size = tcd->size;
-        // host can send any amount of data, but internally it's processed in fixed size chunks.
-        // clear residual data if host is not going to overwrite it all.
-        memset16(dest, 0, DDR_XFER_SAMPLE_COUNT * sizeof(cfixed16_t));
-    }
 
     iowr(DMA_DMEM_PRAM_ADDR, VCPU_ADDR_FOR_DMA(dest));
     iowr(DMA_AXI_ADDRESS, tcd->la9310_mem_address);
@@ -559,9 +557,11 @@ static inline bool dac_enq_pending_buffer(dac_pipeline_t *pipe) {
         if (dac_meta->flags & IQSTREAM_TRX_END) {
             // Short burst (two DAC buffers, or one DDR buffer interpolated): the END buffer is enqueued before the START
             // fired. Same comparator: defer the END as above.
-            if (pipe->in_progress && (int32_t)(phytime_now() - pipe->start_phytime) < 0)
+            // The buffer is transferred whole too, zeros follow its samples.
+            if (pipe->in_progress && (int32_t)(phytime_now() - pipe->start_phytime) < 0) {
+                dac_meta->samples = DAC_XFER_SAMPLE_COUNT;
                 pipe->end_deferred = true;
-            else
+            } else
                 dac_schedule_end(pipe, dac_meta);
         }
     }
@@ -570,16 +570,20 @@ static inline bool dac_enq_pending_buffer(dac_pipeline_t *pipe) {
     return true;
 }
 
-// Interpolated outputs a burst's last DDR buffer has to produce, counted from its first: the outputs of its samples, then
-// the response to them that is still in the filters' history (flushed with zero input). Ending at the buffer's own end
-// would leave samples of a burst that ends close to it in the filters, and the DAC would hold its last value instead (e.g.
-// at x2 the last 8 samples of a burst that ends within 8 samples of a DDR buffer's end); ending there when the burst ends
-// early in the buffer would transmit zeros for up to (2^exponent - 1) DAC buffers more than needed.
+// DAC samples a burst's last DDR buffer has to produce, counted from its first: its samples, interpolated, then the response
+// to them that is still in the filters' history (flushed with zero input), then zeros. Ending at the DDR buffer's own end
+// would leave samples of a burst that ends close to it in the filters (e.g. at x2 the last 8 samples of a burst that ends
+// within 8 samples of a DDR buffer's end); ending there when the burst ends early in the buffer would transmit zeros for up
+// to (2^exponent - 1) DAC buffers more than needed.
+// The zeros fill the AXIQ FIFO: once the DAC is stopped it holds one of the FIFO's entries, from up to the FIFO's length before
+// the end. Anything but zero there is a carrier at the Tx LO, which an Rx on the same frequency receives as a DC offset.
+static inline uint32_t tx_end_outputs(uint16_t exponent, uint16_t samples) {
 #if MAX_INTERPOLATION_EXPONENT > 0
-static inline uint32_t tx_interpolation_end_outputs(uint16_t exponent, uint16_t samples) {
-    return ((uint32_t)samples << exponent) + interpolation_tail_count(exponent);
-}
+    return ((uint32_t)samples << exponent) + interpolation_tail_count(exponent) + DAC_FIFO_SAMPLE_COUNT;
+#else
+    return (uint32_t)samples + DAC_FIFO_SAMPLE_COUNT;
 #endif
+}
 
 // Makes the next DAC buffer from the DDR ring and enqueues it.
 // @return false if it was a late START and was dropped
@@ -602,49 +606,51 @@ static bool ddr_to_dac_buffer(uint16_t pipe) {
     const cfixed16_t *qec_src = ddr_src;
     bool consumed = true;
 
-#if MAX_INTERPOLATION_EXPONENT > 0
+    bool flush = false;
+
     const uint16_t exponent = tx_pipe_exponent(pipe);
+    // the burst's last DDR buffer, its first output. The host cleared what follows the samples in it (fw_config_t::tx_idle_zero).
+    if ((ddr_meta->flags & IQSTREAM_TRX_END) && tx->end_outputs_left == 0 && tx->ready_buffer_offset == 0)
+        tx->end_outputs_left = tx_end_outputs(exponent, ddr_meta->samples);
+#if MAX_INTERPOLATION_EXPONENT > 0
     if (exponent) {
-        if (ddr_meta->flags & IQSTREAM_TRX_START) {
-            ddr_meta->flags ^= IQSTREAM_TRX_START; // clear as ddr buffer is consumed over multiple interpolations
+        if (ddr_meta->flags & IQSTREAM_TRX_START)
             interpolation_clear(&int_pipe[pipe]); // reset interpolator for new start
-        }
-        // the burst's last DDR buffer, its first output
-        if ((ddr_meta->flags & IQSTREAM_TRX_END) && tx->end_outputs_left == 0 && tx->ready_buffer_offset == 0)
-            tx->end_outputs_left = tx_interpolation_end_outputs(exponent, ddr_meta->samples);
         // work memory: the last ring slots, used only when interpolation_needs_work_memory()
         interpolate_work(&int_pipe[pipe], exponent, dac_dest, ddr_src + tx->ready_buffer_offset,
                          ddr_read_buffer[pipe] + (TX_DDR_RING - TX_DDR_RING_INT_SLOTS) * DDR_XFER_SAMPLE_COUNT);
         tx->ready_buffer_offset += interpolation_input_count(exponent);
         qec_src = dac_dest; // in place
-        ddr_meta->phytime += dac_buffer_phyticks(dac);
-        dac_meta->flags &= ~IQSTREAM_TRX_END;
         consumed = tx->ready_buffer_offset >= DDR_XFER_SAMPLE_COUNT;
-        if (tx->end_outputs_left > 0) {
-            if (tx->end_outputs_left <= DAC_XFER_SAMPLE_COUNT) {
-                // the burst's last output is in this DAC buffer: END it there, the rest of the DDR buffer is padding
-                dac_meta->samples = dac_round_up_granule(tx->end_outputs_left);
-                dac_meta->flags |= IQSTREAM_TRX_END;
-                tx->end_outputs_left = 0;
-                consumed = true; // the next burst's START clears the filters
-            } else {
-                tx->end_outputs_left -= DAC_XFER_SAMPLE_COUNT;
-                if (consumed) {
-                    // the samples are still in the filters' history: keep the buffer as zero input for the outputs
-                    // that flush them
-                    memset16(ddr_src, 0, DDR_XFER_SAMPLE_COUNT * sizeof(cfixed16_t));
-                    tx->ready_buffer_offset = 0;
-                    consumed = false;
-                }
-            }
-        }
-    } else
+    }
 #endif
-    {
-        if (ddr_meta->flags & IQSTREAM_TRX_END)
-            dac_meta->samples = dac_round_up_granule(ddr_meta->samples); // transmit no padding past the burst's end
+    if (ddr_meta->flags & IQSTREAM_TRX_END) {
+        if (tx->end_outputs_left <= DAC_XFER_SAMPLE_COUNT) {
+            // the burst's last output is in this DAC buffer: END it there, the rest of the DDR buffer is padding
+            dac_meta->samples = dac_round_up_granule(tx->end_outputs_left);
+            tx->end_outputs_left = 0;
+            consumed = true; // the next burst's START clears the filters
+        } else {
+            dac_meta->flags &= ~IQSTREAM_TRX_END;
+            tx->end_outputs_left -= DAC_XFER_SAMPLE_COUNT;
+            // past the buffer's input: keep the buffer as zeros for the outputs left
+            flush = consumed;
+            consumed = false;
+        }
+    }
+    if (!consumed) {
+        // the DDR buffer's next DAC buffer continues the burst
+        ddr_meta->flags &= ~IQSTREAM_TRX_START;
+        ddr_meta->phytime += dac_buffer_phyticks(dac);
     }
     tx_qec_correction(dac->channel, dac_dest, qec_src, DAC_DMEM_LINES_COUNT, tx_format_gain_log2[pipe]);
+    // From when it is enqueued until the burst starts, the DAC outputs the burst's first sample
+    if (dac_meta->flags & IQSTREAM_TRX_START)
+        *(uint32_t *)dac_dest = 0;
+    if (flush) {
+        memset16(ddr_src, 0, DDR_XFER_SAMPLE_COUNT * sizeof(cfixed16_t));
+        tx->ready_buffer_offset = 0;
+    }
     TRACE_DURATION(T_TX_WORK, DEFAULT_THREAD_ID, t1);
     if (consumed) {
         ++tx->ddr.buffers_consumed;
@@ -817,8 +823,13 @@ void tx_ddr_complete(uint16_t pipe) {
     TRACE_COUNTER(CNT_TX_DDR_READY, ddr_tx_buffers_ready(ddr));
 
     afe_pipeline_t *const afe = &tx_dac[pipe].afe;
-    if (any && afe_dac_buffers_in_use(afe) < MAX_DMA_ENQ)
+    if (any && afe_dac_buffers_in_use(afe) < MAX_DMA_ENQ) {
         ddr_to_dac_work(pipe);
+        // The burst's last DDR buffer makes more than one DAC buffer: enqueue the second now. Made only when the first
+        // completes, it is late for a burst of a single DDR buffer.
+        if (tx_ddr[pipe].end_outputs_left > 0 && afe_dac_buffers_in_use(afe) < MAX_DMA_ENQ)
+            ddr_to_dac_work(pipe);
+    }
     // read ahead into the free ring slots while the DAC is still busy with earlier buffers. A read that completed out of
     // ring order still frees its place in its channel's queue.
     tx_initial_ddr_enque(pipe);
