@@ -179,11 +179,6 @@ void HandleCommand(uint32_t msg_msb, uint32_t msg_lsb) {
         break;
     }
 #endif
-    case MBOX_OPC_PROXY_OFFSET: {
-        status = proxy_set_address(msg_lsb);
-        break;
-    }
-
     default:
         // not a valid command, NACK
         value = op_code;

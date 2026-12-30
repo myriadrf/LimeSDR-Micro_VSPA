@@ -10,28 +10,20 @@
 proxy_data_t proxy DMEM_LINE_TAIL;
 bool proxy_dirty = false;
 
-#define INVALID_ADDRESS ((uint32_t)0xFFFFFFFFu)
-
-static uint32_t proxy_memory_offset = INVALID_ADDRESS;
-
-lime_Result proxy_set_address(uint32_t la9310_mem_addr) {
-    // if (la9310_mem_addr < BASE_PCIE1_TARGET || (la9310_mem_addr + SIZEOF8(proxy_data_t)) > (BASE_PCIE1_TARGET + SIZE_PCIE1_TARGET))
-    //     return lime_Result_OutOfRange;
-    proxy_memory_offset = la9310_mem_addr;// - BASE_PCIE1_TARGET;
-    return lime_Result_Success;
-}
+volatile uint32_t proxy_address;
 
 void proxy_clear(void) { memset16(&proxy, 0, sizeof(proxy)); }
 
 void proxy_post(void) {
     TRACE_START_DURATION(t1);
-    if (proxy_memory_offset == INVALID_ADDRESS)
+    const uint32_t address = proxy_address; // read once, the host may write it at any time
+    if (address == 0)
         return;
 
     if (!dmac_is_available(1 << PROXY_DMA_CHANNEL))
         return;
 
-    dmac_enable(DMAC_WR | PROXY_DMA_CHANNEL, SIZEOF8(proxy), proxy_memory_offset, ADDR8(proxy));
+    dmac_enable(DMAC_WR | PROXY_DMA_CHANNEL, SIZEOF8(proxy), address, ADDR8(proxy));
 
     proxy_dirty = false;
     TRACE_DURATION(T_PROXY, DEFAULT_THREAD_ID, t1);

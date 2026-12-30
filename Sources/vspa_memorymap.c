@@ -7,6 +7,7 @@
 #include "fw_config.h"
 #include "tdd.h"
 #include "dfe.h"
+#include "proxy_data.h"
 
 extern struct ADC_lane rx_adc[];
 extern struct PipeStats rx_stats[];
@@ -31,11 +32,11 @@ const fw_config_t fw_info = {
 };
 
 // table of memory locations that can be discovered by software and interacted directly
+// Its 16 entries fill a DMEM line, one more takes a whole line (128 bytes) from the stack.
 const vspa_feature_t features_map[] __attribute__((section(".mmap_entry"))) = {
 #if TRACE_ENABLED
     { VSPA_MMAP_L1_TRACE, (uint32_t)&trace_hif },
 #endif
-    { VSPA_MMAP_TXDMA_LANE0, (uint32_t)&tx_hdma[0] },
     { VSPA_MMAP_STATS, (uint32_t)&rx_stats[0] },
     { VSPA_MMAP_STATS2, (uint32_t)&tx_stats },
     { VSPA_MMAP_TX_TONE_LANE0, (uint32_t)&tx_tone_state[0] },
@@ -53,5 +54,6 @@ const vspa_feature_t features_map[] __attribute__((section(".mmap_entry"))) = {
     { VSPA_CHANNEL_RX_CONFIG_ARRAY, (uint32_t)&rx_channel_cfg },
     { VSPA_CHANNEL_TX_CONFIG_ARRAY, (uint32_t)&tx_channel_cfg },
     { VSPA_MMAP_STREAM_ORIGIN, (uint32_t)&stream_origin_phyticks },
+    { VSPA_MMAP_PROXY_ADDRESS, (uint32_t)&proxy_address },
     { VSPA_MMAP_NONE, 0 }
 };
