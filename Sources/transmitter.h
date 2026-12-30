@@ -103,11 +103,8 @@ typedef struct TxPipeline {
 extern tx_ddr_pipeline_t tx_ddr[TX_PIPE_COUNT];
 extern tone_state_t tx_tone_state[TX_PIPE_COUNT];
 
-// Only sets the pipe's channel, the pipe must be stopped (tx_lane_abort()). There is no init at boot: tx_lane_prime() and
-// tx_tone_enable() reset what they use, one of them has to follow.
-int tx_select_channel(uint16_t pipe, e_tx_channel channel);
-int tx_set_sample_format(uint16_t lane, iq_sample_format_e format);
-
+// Resets the lane, which must be stopped (tx_lane_abort()), for a stream of the channel and format in host_config. There is
+// no init at boot: tx_lane_prime() and tx_tone_enable() reset what they use.
 void tx_lane_prime(uint16_t lane);
 void tx_lane_abort(uint16_t lane);
 

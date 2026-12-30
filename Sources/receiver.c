@@ -14,6 +14,7 @@
 #include "vspa_iqstream.h"
 #include "phytimer.h"
 #include "proxy_data.h"
+#include "host_config.h"
 #include "nco_correlator.h"
 #if MAX_DECIMATION_EXPONENT > 0
 #include "decimation/decimation.h"
@@ -110,8 +111,8 @@ rx_pipeline_t rx_pipe[RX_PIPE_COUNT];
 #if RX_PIPE_COUNT > 2
 #error "add rx_axiq_configs[], rx_adc[], rx_ddr[] and rx_hdma[] initializers for the extra pipes"
 #endif
-// Set on channel select, by default pipe N streams VSPA_RX0 + N. There is no init at boot, and the host aborts the lanes
-// before it selects their channels, so the defaults have to be complete for axiq_pipe_reset().
+// Set for the pipe's channel by rx_pipe_setup(). There is no init at boot, and the host aborts the lanes before it primes
+// them, so the defaults have to be complete for axiq_pipe_reset().
 axiq_config_t rx_axiq_configs[RX_PIPE_COUNT] = {
     AXIQ_CONFIG_RX(VSPA_RX0),
 #if RX_PIPE_COUNT > 1
@@ -290,28 +291,6 @@ static inline void rx_ddr_pipe_reset(uint16_t pipe) {
     dmac_abort(dma_mask);
     WAIT_FOR(!dmac_is_running(dma_mask), VSPA_DEFAULT_TIMEOUT);
     dma_clear_all_bits(dma_mask);
-}
-
-int rx_select_channel(uint16_t pipe, e_rx_channel channel) {
-    if (pipe >= RX_PIPE_COUNT || channel > VSPA_RX1)
-        return lime_Result_InvalidValue;
-    pipe = RX_PIPE_INDEX(pipe);
-    adc_pipeline_t *const adc = &rx_adc[pipe];
-    adc->channel = channel;
-
-    rx_axiq_fill_config(&rx_axiq_configs[pipe], channel);
-    return lime_Result_Success;
-}
-
-int rx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
-    if (pipe >= RX_PIPE_COUNT)
-        return lime_Result_InvalidValue;
-    pipe = RX_PIPE_INDEX(pipe);
-    if (format == IQ_SAMPLE_FORMAT_I12)
-        rx_format_gain_log2[pipe] = -4;
-    else
-        rx_format_gain_log2[pipe] = 0;
-    return lime_Result_Success;
 }
 
 // Prime ADC AXIQ and DMA engine, the actual start is triggered by phytimer
@@ -716,13 +695,22 @@ void rx_ddr_dma_complete(uint16_t pipe) {
     TRACE_DURATION(T_DDR_WR_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
-void rx_lane_prime(uint16_t pipe) {
+// Sets the channel that the pipe streams and resets the pipe, which must be stopped (rx_lane_stop())
+static __noinline void rx_pipe_setup(uint16_t pipe, uint16_t channel) {
     pipe = RX_PIPE_INDEX(pipe);
+    rx_adc[pipe].channel = channel;
+    rx_axiq_fill_config(&rx_axiq_configs[pipe], channel);
     rx_adc_pipe_reset(&rx_adc[pipe]);
     rx_ddr_pipe_reset(pipe);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
     rx_dc_track_reset(pipe);
     rx_decimation_clear(pipe);
+}
+
+void rx_lane_prime(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
+    rx_format_gain_log2[pipe] = host_config.rx_pipe[pipe].sample_format == IQ_SAMPLE_FORMAT_I12 ? -4 : 0;
+    rx_pipe_setup(pipe, host_config.rx_pipe[pipe].channel);
 }
 
 void rx_stream_start_delays(uint32_t rx_delay[]) {
@@ -768,11 +756,8 @@ void rx_lane_stop(uint16_t pipe) {
 
 int rx_dft_start(e_rx_channel channel, int32_t fcw) {
     const uint16_t pipe = 0;
-    rx_lane_stop(pipe); // the channel it was streaming, the prime below only resets the new one
-    const int status = rx_select_channel(pipe, channel);
-    if (status != lime_Result_Success)
-        return status;
-    rx_lane_prime(pipe);
+    rx_lane_stop(pipe); // the channel it was streaming, the setup below only resets the new one
+    rx_pipe_setup(pipe, channel);
     rx_pipe[pipe].work_path = RX_WORK_DFT;
 
     const vspa_channel_config_t *const cfg = rx_pipe_cfg(pipe);

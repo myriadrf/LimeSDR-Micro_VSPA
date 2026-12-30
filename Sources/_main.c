@@ -125,25 +125,6 @@ void HandleCommand(uint32_t msg_msb, uint32_t msg_lsb) {
     int32_t status = lime_Result_Success;
 
     switch (op_code) {
-    case MBOX_OPC_RX_CHAN_SELECT: {
-        const uint8_t lane = msg_lsb & 0xFF;
-        const uint8_t channel = (msg_lsb >> 8) & 0xFF;
-        status = rx_select_channel(lane, (e_rx_channel)channel);
-        break;
-    }
-    case MBOX_OPC_TX_CHAN_SELECT: {
-        const uint8_t pipe = msg_lsb & 0xFF;
-        const uint8_t channel = (msg_lsb >> 8) & 0xFF;
-        status = tx_select_channel(pipe, (e_tx_channel)channel);
-        break;
-    }
-    case MBOX_OPC_SET_SAMPLE_FORMAT: {
-        const uint8_t lane = msg_lsb & 0xFF;
-        const iq_sample_format_e format = (iq_sample_format_e)((msg_lsb >> 8) & 0xFF);
-        const bool tx = msg_lsb & (1 << 16);
-        status = tx ? tx_set_sample_format(lane, format) : rx_set_sample_format(lane, format);
-        break;
-    }
     case MBOX_OPC_SINGLE_TONE_TX: {
         const uint8_t lane = 0;// msg_lsb & 0xFF;
         const bool enable = msg_lsb & (1 << 16);

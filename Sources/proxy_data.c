@@ -1,6 +1,7 @@
 #include "proxy_data.h"
 
 #include "dma_common.h"
+#include "host_config.h"
 #include "l1-trace.h"
 
 #include "chip.h"
@@ -10,13 +11,11 @@
 proxy_data_t proxy DMEM_LINE_TAIL;
 bool proxy_dirty = false;
 
-volatile uint32_t proxy_address;
-
 void proxy_clear(void) { memset16(&proxy, 0, sizeof(proxy)); }
 
 void proxy_post(void) {
     TRACE_START_DURATION(t1);
-    const uint32_t address = proxy_address; // read once, the host may write it at any time
+    const uint32_t address = host_config.proxy_address; // read once, the host may write it at any time
     if (address == 0)
         return;
 

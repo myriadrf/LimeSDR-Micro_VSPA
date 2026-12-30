@@ -18,6 +18,7 @@
 #include "vspa_iqstream.h"
 #include "phytimer.h"
 #include "proxy_data.h"
+#include "host_config.h"
 #include "tdd.h"
 #include "receiver.h"
 
@@ -313,20 +314,6 @@ static void tx_ddr_reset(uint16_t pipe) {
     tx_interpolation_clear(pipe);
     // memset16(tx->meta, 0, sizeof(tx->meta));
     tx_ddr_ring_reset(tx);
-}
-
-int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
-    if (pipe >= TX_PIPE_COUNT || channel >= TX_CHANNEL_COUNT)
-        return lime_Result_InvalidValue;
-    pipe = TX_PIPE_INDEX(pipe);
-    // VSPA_TX0 is the only Tx channel, its AXIQ config is fixed
-    tx_dac[pipe].channel = channel;
-#if TX_CHANNEL_COUNT > 1
-    // DAC DMA allowed comparator of the channel. The schedule table is shared, which is fine while there is one pipe.
-    const uint16_t dac_allowed = tx_dac[pipe].afe.config->phytimer_id;
-    tx_tdd_set_dac_allowed_comparator(dac_allowed);
-#endif
-    return lime_Result_Success;
 }
 
 void tx_lane_try_ddr_enqueue(uint16_t pipe, bool vcpu_trig) {
@@ -839,17 +826,6 @@ void tx_ddr_complete(uint16_t pipe) {
     TRACE_DURATION(T_DDR_RD_COMPLETE, DEFAULT_THREAD_ID, t1);
 }
 
-int tx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
-    if (pipe >= TX_PIPE_COUNT)
-        return lime_Result_InvalidValue;
-    pipe = TX_PIPE_INDEX(pipe);
-    if (format == IQ_SAMPLE_FORMAT_I12)
-        tx_format_gain_log2[pipe] = 4;
-    else
-        tx_format_gain_log2[pipe] = 0;
-    return lime_Result_Success;
-}
-
 // The transmission stopped before its END: the window ends now
 static __noinline void tx_window_abort(dac_pipeline_t *dac) {
     if (dac->in_progress)
@@ -896,6 +872,12 @@ void tx_lane_prime(uint16_t pipe) {
     dac_pipeline_t *const dac = &tx_dac[pipe];
     memset16(&tx_stats, 0, sizeof(tx_stats));
 
+    tx_format_gain_log2[pipe] = host_config.tx_pipe.sample_format == IQ_SAMPLE_FORMAT_I12 ? 4 : 0;
+#if TX_CHANNEL_COUNT > 1 // else VSPA_TX0 is the only channel, and its AXIQ config is fixed
+    dac->channel = host_config.tx_pipe.channel;
+    // DAC DMA allowed comparator of the channel. The schedule table is shared, which is fine while there is one pipe.
+    tx_tdd_set_dac_allowed_comparator(dac->afe.config->phytimer_id);
+#endif
     tx_ddr_reset(pipe);
     tx_host_dma_reset(pipe);
 

@@ -7,7 +7,7 @@
 #include "fw_config.h"
 #include "tdd.h"
 #include "dfe.h"
-#include "proxy_data.h"
+#include "host_config.h"
 
 extern struct ADC_lane rx_adc[];
 extern struct PipeStats rx_stats[];
@@ -27,9 +27,17 @@ const fw_config_t fw_info = {
     .tx_ddr_max_channels = TX_DDR_MAX_CHANNELS,
     .rx_packed12 = RX_PACK12,
     .rx_dc_tracking = 1,
+    .pipe_config = 1,
     .rx_channel_count = RX_CHANNEL_COUNT,
     .tx_channel_count = TX_CHANNEL_COUNT,
 };
+
+volatile vspa_host_config_t host_config = {
+    .rx_pipe = { { .channel = VSPA_RX0 }, { .channel = VSPA_RX1 } },
+};
+#if RX_PIPE_COUNT > VSPA_HOST_CONFIG_RX_PIPES
+#error "vspa_host_config_t has too few Rx pipes"
+#endif
 
 // table of memory locations that can be discovered by software and interacted directly
 // Its 16 entries fill a DMEM line, one more takes a whole line (128 bytes) from the stack.
@@ -54,6 +62,6 @@ const vspa_feature_t features_map[] __attribute__((section(".mmap_entry"))) = {
     { VSPA_CHANNEL_RX_CONFIG_ARRAY, (uint32_t)&rx_channel_cfg },
     { VSPA_CHANNEL_TX_CONFIG_ARRAY, (uint32_t)&tx_channel_cfg },
     { VSPA_MMAP_STREAM_ORIGIN, (uint32_t)&stream_origin_phyticks },
-    { VSPA_MMAP_PROXY_ADDRESS, (uint32_t)&proxy_address },
+    { VSPA_MMAP_HOST_CONFIG, (uint32_t)&host_config },
     { VSPA_MMAP_NONE, 0 }
 };

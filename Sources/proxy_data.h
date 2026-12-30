@@ -21,10 +21,6 @@ typedef struct Proxy_Data {
 extern proxy_data_t proxy DMEM_LINE_TAIL;
 extern bool proxy_dirty;
 
-// LA9310 address of the host buffer that proxy is posted to, 0 = none. Written by host through the features map
-// (VSPA_MMAP_PROXY_ADDRESS).
-extern volatile uint32_t proxy_address;
-
 void proxy_clear(void);
 
 #endif // LIME_POSTED_STATS_H
