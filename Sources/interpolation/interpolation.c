@@ -46,34 +46,24 @@ static void interpolate_cascade(interpolator_cascade_t *cas, cfixed16_t *dest, c
 }
 
 // Both kernels are causal 16 taps per output phase: y[n] depends on the stage input x[n-15]..x[n], so a stage's output lags
-// the response to its last input sample by 15 input samples.
-#define INT_KERNEL_HISTORY 15
-
-uint16_t interpolation_tail_count(uint16_t exponent) {
-    // stages in the order interpolate_work() runs them: the first cascade (if any), then the last one; x4 stages first
-    // not an initializer: with a run time value in it the compiler clears the array with a library call, 176 bytes of PRAM
-    uint16_t cascade_exponents[2];
-    cascade_exponents[0] = 0;
-    cascade_exponents[1] = exponent;
-#if INT_CASCADES_COUNT > 1
-    if (exponent > INT_EXPONENT_PER_CASCADE) {
-        cascade_exponents[0] = exponent - INT_EXPONENT_PER_CASCADE;
-        cascade_exponents[1] = INT_EXPONENT_PER_CASCADE;
-    }
+// the response to its last input sample by 15 input samples. The tail is the sum over the stages, in the order
+// interpolate_work() runs them (the first cascade, if any, then the last one; x4 stages first, then x2), of
+// 15 << (exponent - exponent applied before the stage) final output samples. A table: computing it takes 300 bytes of PRAM.
+#if INT_CASCADE_EXPONENT_LIMIT != 4 || MAX_INTERPOLATION_EXPONENT > 7
+#error "update tail_counts[]"
 #endif
-    uint16_t tail = 0;
-    uint16_t done = 0; // exponent applied before the stage
-    for (uint16_t c = 0; c < 2; ++c) {
-        uint16_t remaining = cascade_exponents[c];
-        while (remaining > 0) {
-            const uint16_t step_pow2 = (remaining >= 2) ? 2 : 1;
-            tail += INT_KERNEL_HISTORY << (exponent - done); // stage input samples, in final output samples
-            done += step_pow2;
-            remaining -= step_pow2;
-        }
-    }
-    return tail;
-}
+static const uint16_t tail_counts[8] = {
+    0,
+    15 << 1, // x2
+    15 << 2, // x4
+    (15 << 3) + (15 << 1), // x4 x2
+    (15 << 4) + (15 << 2), // x4 x4
+    (15 << 5) + (15 << 4) + (15 << 2), // x2, x4 x4
+    (15 << 6) + (15 << 4) + (15 << 2), // x4, x4 x4
+    (15 << 7) + (15 << 5) + (15 << 4) + (15 << 2), // x4 x2, x4 x4
+};
+
+uint16_t interpolation_tail_count(uint16_t exponent) { return tail_counts[exponent]; }
 
 void interpolate_work(interpolation_pipeline_t *pipe, uint16_t exponent, cfixed16_t *dest, cfixed16_t *src, cfixed16_t *work) {
     cfixed16_t *const cascade_output = work; // first cascade output block, INT_CASCADE_BUFFER_COUNT

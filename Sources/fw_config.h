@@ -31,6 +31,12 @@
 #define TX_CHANNEL_COUNT 1
 #define TX_PIPE_COUNT 1
 
+// The index of a pipe, constant when the build has a single one: the compiler then addresses the pipe's data directly,
+// without computing the addresses, which takes much less PRAM and time. Functions that take a pipe start with
+// pipe = RX_PIPE_INDEX(pipe), after checking its range if it comes from the host.
+#define RX_PIPE_INDEX(pipe) (RX_PIPE_COUNT > 1 ? (pipe) : 0)
+#define TX_PIPE_INDEX(pipe) (TX_PIPE_COUNT > 1 ? (pipe) : 0)
+
 #define SAMPLES_IN_DMEM_LINE 32
 
 // DMEM placement, see the .data section of LCF/la9310_iqplayer.lcf. The linker places objects in input order and does

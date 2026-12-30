@@ -78,7 +78,7 @@ typedef struct TxDDR_lane {
     uint32_t end_outputs_left;
 } tx_ddr_pipeline_t;
 
-static inline uint8_t tx_ddr_next_slot(const tx_ddr_pipeline_t *tx, uint8_t slot) {
+static inline __attribute__((always_inline)) uint8_t tx_ddr_next_slot(const tx_ddr_pipeline_t *tx, uint8_t slot) {
     return slot + 1 == tx->ring_len ? 0 : slot + 1;
 }
 

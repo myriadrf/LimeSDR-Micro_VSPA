@@ -143,11 +143,13 @@ bool tx_window_overlaps(uint32_t begin, uint32_t end) {
 
 // Interpolation exponent of the channel the pipe streams
 // 0 in a build without interpolation, whatever the host set
-static inline uint16_t tx_pipe_exponent(uint16_t pipe) {
+static inline __attribute__((always_inline)) uint16_t tx_pipe_exponent(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     return MAX_INTERPOLATION_EXPONENT > 0 ? tx_channel_cfg[tx_dac[pipe].channel].oversample_exponent : 0;
 }
 
 static inline void tx_interpolation_clear(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
 #if MAX_INTERPOLATION_EXPONENT > 0
     interpolation_clear(&int_pipe[pipe]);
 #endif
@@ -192,7 +194,7 @@ static inline cfixed16_t *tx_ddr_next_enq_buffer(const tx_ddr_pipeline_t *tx) {
 
 static inline uint16_t tx_ddr_dma_channel(uint16_t channel) { return DDR_RD_DMA_CHANNEL_1 + channel; }
 
-static inline uint16_t tx_ddr_channel_in_flight(const tx_ddr_channel_t *ch) { return ch->count_enque - ch->count_complete; }
+static inline uint32_t tx_ddr_channel_in_flight(const tx_ddr_channel_t *ch) { return ch->count_enque - ch->count_complete; }
 
 // DMA channels in use, a constant 1 in a build with one, so that the code for more folds away
 static inline uint8_t tx_ddr_channel_count(const tx_ddr_pipeline_t *tx) { return TX_DDR_MAX_CHANNELS > 1 ? tx->channel_count : 1; }
@@ -250,6 +252,7 @@ static inline void dac_stop_immediate() { timer_trig_immediate_async(PHY_TIMER_C
 
 // @brief Attempt to enque all available DDR buffers (free ring slots, at most MAX_DMA_ENQ reads in flight per channel)
 static void tx_initial_ddr_enque(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     for (int i = 0; i < tx->ring_len; ++i) {
         const uint16_t in_use = ddr_tx_buffers_in_use(&tx->ddr);
@@ -280,6 +283,7 @@ static void tx_dac_reset(dac_pipeline_t *dac) {
 }
 
 static void tx_host_dma_reset(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_hdma[pipe].tcd_table.done = 0;
     tcd_fifo_reset(&tx_hdma[pipe].tcd_table);
     proxy.tx_dma_done = 0;
@@ -290,6 +294,7 @@ static void tx_host_dma_reset(uint16_t pipe) {
 // ring slot(s) as its work memory, so the exponent must not cross that limit until the next reset. The DMA channels
 // used are also set here, from the channel's config.
 static void tx_ddr_reset(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     timer_trig_immediate_async(PHY_TIMER_COMP_VSPA_GO_1, ePhyTimerComparatorOut0);
 #if MAX_INTERPOLATION_EXPONENT > 0
@@ -313,6 +318,7 @@ static void tx_ddr_reset(uint16_t pipe) {
 int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
     if (pipe >= TX_PIPE_COUNT || channel >= TX_CHANNEL_COUNT)
         return lime_Result_InvalidValue;
+    pipe = TX_PIPE_INDEX(pipe);
     // VSPA_TX0 is the only Tx channel, its AXIQ config is fixed
     tx_dac[pipe].channel = channel;
 #if TX_CHANNEL_COUNT > 1
@@ -324,6 +330,7 @@ int tx_select_channel(uint16_t pipe, e_tx_channel channel) {
 }
 
 void tx_lane_try_ddr_enqueue(uint16_t pipe, bool vcpu_trig) {
+    pipe = TX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     ddr_pipeline_t *const ddr = &tx->ddr;
@@ -590,6 +597,7 @@ static inline uint32_t tx_interpolation_end_outputs(uint16_t exponent, uint16_t 
 // Makes the next DAC buffer from the DDR ring and enqueues it.
 // @return false if it was a late START and was dropped
 static bool ddr_to_dac_buffer(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     dac_pipeline_t *const dac = &tx_dac[pipe];
@@ -668,6 +676,7 @@ static bool ddr_to_dac_buffer(uint16_t pipe) {
 // either, so no new DDR read is enqueued whose completion would come back here: keep going with the next DAC buffer
 // until one is in time.
 static void ddr_to_dac_work(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     ddr_pipeline_t *const ddr = &tx_ddr[pipe].ddr;
     uint16_t dropped = 0;
     while (!ddr_to_dac_buffer(pipe) && ++dropped < TX_LATE_DAC_DROP_MAX && ddr_tx_buffers_ready(ddr) > 0)
@@ -675,6 +684,7 @@ static void ddr_to_dac_work(uint16_t pipe) {
 }
 
 static void dac_generate_tone_work(uint16_t pipe, cfixed16_t *buf) {
+    pipe = TX_PIPE_INDEX(pipe);
     gen_nco_single_tone(buf, DAC_XFER_SIZE_BYTES / DMEM_LINE_SIZE_BYTES,
                         tx_tone_state[pipe].fcw >> tx_pipe_exponent(pipe) // adjust fcw to host side expected sample rate
                         ,
@@ -685,6 +695,7 @@ static void dac_generate_tone_work(uint16_t pipe, cfixed16_t *buf) {
 
 // One DAC transfer completed
 static void dac_buffer_complete(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     dac_pipeline_t *const dac = &tx_dac[pipe];
     afe_pipeline_t *const afe = &dac->afe;
     ddr_pipeline_t *const ddr = &tx_ddr[pipe].ddr;
@@ -727,6 +738,7 @@ static void dac_buffer_complete(uint16_t pipe) {
 // while a transfer is under way (handshake with the AXIQ FIFO), and for one that waits for its START. A flag with no
 // transfer queued is stale.
 void dac_dma_complete(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     afe_pipeline_t *const afe = &tx_dac[pipe].afe;
     const uint32_t dma_mask = 1 << afe_dma_channel(afe);
@@ -744,6 +756,7 @@ void dac_dma_complete(uint16_t pipe) {
 
 // @brief Aborts and drops all current DDR buffers
 static void tx_drop_ddr(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     ddr_pipeline_t *const ddr = &tx->ddr;
     tx_stats.dfe_drop += ddr_tx_buffers_in_use(ddr);
@@ -774,6 +787,7 @@ static void tx_drop_ddr(uint16_t pipe) {
 // queued on its channel counts as complete unless the channel still runs, in which case the last one does not. A read
 // that completes after the clear sets the flag again. A flag with no read queued is stale (from before an abort).
 void tx_ddr_complete(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     ddr_pipeline_t *const ddr = &tx->ddr;
@@ -828,6 +842,7 @@ void tx_ddr_complete(uint16_t pipe) {
 int tx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
     if (pipe >= TX_PIPE_COUNT)
         return lime_Result_InvalidValue;
+    pipe = TX_PIPE_INDEX(pipe);
     if (format == IQ_SAMPLE_FORMAT_I12)
         tx_format_gain_log2[pipe] = 4;
     else
@@ -876,6 +891,7 @@ static inline void tx_handle_dac_underrun(void) {
 
 // Resets pipeline for streaming session
 void tx_lane_prime(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_ddr_pipeline_t *const tx = &tx_ddr[pipe];
     dac_pipeline_t *const dac = &tx_dac[pipe];
     memset16(&tx_stats, 0, sizeof(tx_stats));
@@ -894,6 +910,7 @@ void tx_lane_prime(uint16_t pipe) {
 
 // Aborts any pending transfers and resets the pipeline's AXIQ FIFO
 void tx_lane_abort(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     tx_drop_ddr(pipe);
     axiq_pipe_reset(&tx_dac[pipe].afe);
     // else the window would last until the next Tx stream, and keep Rx half duplex and DC tracking from working
@@ -903,6 +920,7 @@ void tx_lane_abort(uint16_t pipe) {
 int tx_tone_enable(uint16_t pipe, bool enable) {
     if (pipe >= TX_PIPE_COUNT)
         return lime_Result_InvalidValue;
+    pipe = TX_PIPE_INDEX(pipe);
     if (tx_pipe[pipe].generate_tone == enable)
         return 0;
     tx_pipe[pipe].generate_tone = enable;
@@ -928,6 +946,7 @@ int tx_tone_enable(uint16_t pipe, bool enable) {
 }
 
 void host_submitted_tx_tcd(uint16_t pipe) {
+    pipe = TX_PIPE_INDEX(pipe);
     if (ddr_tx_buffers_in_use(&tx_ddr[pipe].ddr) >= tx_ddr[pipe].ring_len)
         return; // skip, all ddr buffers are in use
 

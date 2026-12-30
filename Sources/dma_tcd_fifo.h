@@ -51,7 +51,7 @@ static inline void tcd_fifo_pop(dma_tcd_fifo_t *fifo) { ++fifo->head; }
 static inline dma_tcd_t *tcd_fifo_front(dma_tcd_fifo_t *fifo) { return &fifo->items[fifo->head & TCD_FIFO_SIZE_MASK]; }
 static inline dma_tcd_t *tcd_fifo_back(dma_tcd_fifo_t *fifo) { return &fifo->items[fifo->tail & TCD_FIFO_SIZE_MASK]; }
 
-static inline uint16_t tcd_fifo_size(const dma_tcd_fifo_t *fifo) { return fifo->tail - fifo->head; }
+static inline uint32_t tcd_fifo_size(const dma_tcd_fifo_t *fifo) { return fifo->tail - fifo->head; }
 
 static inline bool tcd_fifo_isfull(const dma_tcd_fifo_t *fifo) { return tcd_fifo_size(fifo) == TCD_FIFO_SIZE; }
 

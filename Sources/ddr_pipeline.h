@@ -49,14 +49,14 @@ static inline cfixed16_t *ddr_next_enq_buffer(const ddr_pipeline_t *pipe) {
 }
 
 // DDR transfers in flight on the DMA channel
-static inline uint16_t ddr_xfer_in_flight(const ddr_pipeline_t *pipe) { return pipe->count_dmac_enque - pipe->count_dmac_complete; }
+static inline uint32_t ddr_xfer_in_flight(const ddr_pipeline_t *pipe) { return pipe->count_dmac_enque - pipe->count_dmac_complete; }
 
 static inline meta_t *ddr_next_enq_meta(ddr_pipeline_t *pipe) { return &pipe->meta[pipe->count_dmac_enque & 0x1]; }
 
 static inline meta_t *ddr_next_complete_meta(ddr_pipeline_t *pipe) { return &pipe->meta[pipe->count_dmac_complete & 0x1]; }
 
-static inline uint16_t ddr_tx_buffers_in_use(const ddr_pipeline_t *pipe) { return pipe->count_dmac_enque - pipe->buffers_consumed; }
-static inline uint16_t ddr_tx_buffers_ready(const ddr_pipeline_t *pipe) {
+static inline uint32_t ddr_tx_buffers_in_use(const ddr_pipeline_t *pipe) { return pipe->count_dmac_enque - pipe->buffers_consumed; }
+static inline uint32_t ddr_tx_buffers_ready(const ddr_pipeline_t *pipe) {
     return pipe->count_dmac_complete - pipe->buffers_consumed;
 }
 

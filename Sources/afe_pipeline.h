@@ -104,15 +104,15 @@ static inline cfixed16_t *afe_next_complete_buffer(afe_pipeline_t *pipe) {
     return pipe->base_buffer + (pipe->count_dmac_complete & 0x1) * AXIQ_XFER_SAMPLES_COUNT;
 }
 
-static inline uint16_t afe_buffers_in_flight(const afe_pipeline_t *pipe) {
+static inline uint32_t afe_buffers_in_flight(const afe_pipeline_t *pipe) {
     return pipe->count_dmac_enque - pipe->count_dmac_complete;
 }
 
-static inline uint16_t afe_dac_buffers_prepared(const afe_pipeline_t *pipe) {
+static inline uint32_t afe_dac_buffers_prepared(const afe_pipeline_t *pipe) {
     return pipe->buffers_prepared - pipe->count_dmac_enque;
 }
 
-static inline uint16_t afe_dac_buffers_in_use(const afe_pipeline_t *pipe) {
+static inline uint32_t afe_dac_buffers_in_use(const afe_pipeline_t *pipe) {
     return pipe->buffers_prepared - pipe->count_dmac_complete;
 }
 

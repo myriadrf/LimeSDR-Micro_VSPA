@@ -128,13 +128,16 @@ adc_pipeline_t rx_adc[RX_PIPE_COUNT] = {
 // Written by host through the features map (VSPA_CHANNEL_RX_CONFIG_ARRAY)
 vspa_channel_config_t rx_channel_cfg[RX_CHANNEL_COUNT];
 
-static inline const vspa_channel_config_t *rx_pipe_cfg(uint16_t pipe) { return &rx_channel_cfg[rx_adc[pipe].channel]; }
+static inline __attribute__((always_inline)) const vspa_channel_config_t *rx_pipe_cfg(uint16_t pipe) {
+    return &rx_channel_cfg[rx_adc[RX_PIPE_INDEX(pipe)].channel];
+}
 // Decimation exponent, 0 in a build without decimation whatever the host set
 static inline uint16_t rx_pipe_exponent(uint16_t pipe) {
     return MAX_DECIMATION_EXPONENT > 0 ? rx_pipe_cfg(pipe)->oversample_exponent : 0;
 }
 
 static inline void rx_decimation_clear(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
 #if MAX_DECIMATION_EXPONENT > 0
     decimation_clear(&dec_pipe[pipe]);
 #endif
@@ -166,10 +169,19 @@ static inline counter64_t ddr_buffer_timestamp(const counter64_t *end_phyticks, 
     return timestamp;
 }
 
-static inline void rx_wip_tcd_load(uint16_t pipe) {
+// Not a struct assignment, which is expanded at each use
+static __noinline void tcd_copy(dma_tcd_t *dst, const dma_tcd_t *src) {
+    volatile uint32_t *const d = (volatile uint32_t *)dst;
+    const volatile uint32_t *const s = (const volatile uint32_t *)src;
+    for (uint16_t i = 0; i < sizeof(dma_tcd_t) / sizeof(uint32_t); ++i)
+        d[i] = s[i];
+}
+
+static __noinline void rx_wip_tcd_load(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     dma_tcd_fifo_t *const outputs = &rx_output_blocks[pipe];
-    rx_wip_tcd[pipe] = *tcd_fifo_front(&rx_hdma[pipe].tcd_table);
+    tcd_copy(&rx_wip_tcd[pipe], tcd_fifo_front(&rx_hdma[pipe].tcd_table));
     rx->wip_tcd_output = &outputs->items[(outputs->tail + rx->outputs_closed) & TCD_FIFO_SIZE_MASK];
     dma_tcd_reset(rx->wip_tcd_output);
 }
@@ -179,11 +191,12 @@ static inline void rx_wip_tcd_load(uint16_t pipe) {
 // DDR write completes (rx_output_publish()), the host must not read the buffer before. Nothing waits for the write:
 // at high sample rates the DDR write channel is hardly ever idle, and an ADC buffer lasts only a few us.
 static void rx_wip_tcd_close(uint16_t pipe, uint32_t extra_flags) {
+    pipe = RX_PIPE_INDEX(pipe);
     // timestamp and size are filled in while the data transfers are enqueued
     rx_pipe[pipe].wip_tcd_output->flags |= extra_flags;
     ++rx_pipe[pipe].outputs_closed;
 
-    *(tcd_fifo_back(&rx_hdma[pipe].tcd_table)) = *tcd_fifo_front(&rx_hdma[pipe].tcd_table);
+    tcd_copy(tcd_fifo_back(&rx_hdma[pipe].tcd_table), tcd_fifo_front(&rx_hdma[pipe].tcd_table));
     tcd_fifo_pop(&rx_hdma[pipe].tcd_table);
     tcd_fifo_push(&rx_hdma[pipe].tcd_table);
     rx_wip_tcd_load(pipe);
@@ -192,6 +205,7 @@ static void rx_wip_tcd_close(uint16_t pipe, uint32_t extra_flags) {
 // Publishes the oldest closed TCD's output block: its samples are all in the host buffer. DDR writes complete in order,
 // so closed TCDs complete in order too.
 static void rx_output_publish(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     if (rx_pipe[pipe].outputs_closed == 0)
         return; // should not happen
     --rx_pipe[pipe].outputs_closed;
@@ -207,6 +221,7 @@ static void rx_output_publish(uint16_t pipe) {
 // none in flight.
 // Not inlined into its four callers: it is off the per-buffer path, and PRAM is short.
 static __noinline void rx_wip_tcd_discontinuity(uint16_t pipe, uint32_t flags) {
+    pipe = RX_PIPE_INDEX(pipe);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     // nothing written into it yet
     if (!tcd_is_valid(&rx_wip_tcd[pipe]) || rx->wip_tcd_output->size == 0)
@@ -255,6 +270,7 @@ static inline void rx_adc_pipe_reset(adc_pipeline_t *adc) {
 }
 
 static inline void rx_ddr_pipe_reset(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     ddr_pipe_reset(ddr);
 
@@ -279,6 +295,7 @@ static inline void rx_ddr_pipe_reset(uint16_t pipe) {
 int rx_select_channel(uint16_t pipe, e_rx_channel channel) {
     if (pipe >= RX_PIPE_COUNT || channel > VSPA_RX1)
         return lime_Result_InvalidValue;
+    pipe = RX_PIPE_INDEX(pipe);
     adc_pipeline_t *const adc = &rx_adc[pipe];
     adc->channel = channel;
 
@@ -289,6 +306,7 @@ int rx_select_channel(uint16_t pipe, e_rx_channel channel) {
 int rx_set_sample_format(uint16_t pipe, iq_sample_format_e format) {
     if (pipe >= RX_PIPE_COUNT)
         return lime_Result_InvalidValue;
+    pipe = RX_PIPE_INDEX(pipe);
     if (format == IQ_SAMPLE_FORMAT_I12)
         rx_format_gain_log2[pipe] = -4;
     else
@@ -317,6 +335,7 @@ static inline void initial_adc_enq(afe_pipeline_t *afe) {
 
 // @param timestamp of the first sample in the buffer
 static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, counter64_t timestamp) {
+    pipe = RX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
@@ -385,6 +404,7 @@ static void rx_lane_try_ddr_enqueue(uint16_t pipe, const cfixed16_t *buffer, cou
 // @param gate restart after a Tx window (half duplex gating), not after a loss
 // @param not_before earliest phytime of the restart
 static void rx_restart(uint16_t pipe, bool gate, uint32_t not_before) {
+    pipe = RX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
@@ -462,6 +482,7 @@ static bool rx_buffer_in_tx_window(uint16_t pipe, uint32_t buffer_time, uint32_t
 
 // DC offset tracking with an ADC buffer's corrected samples, unless it is on hold for a Tx window
 static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, int16_t gain_log2, uint32_t buffer_time) {
+    pipe = RX_PIPE_INDEX(pipe);
     const uint16_t channel = rx_adc[pipe].channel;
     const vspa_qec_params_t *const qec = &rx_qec_params[channel];
     if (qec->dc_tracking_log2 && qec->dc_tracking_tx_hold && rx_buffer_in_tx_window(pipe, buffer_time, RX_DC_HOLD_MARGIN_TICKS))
@@ -471,6 +492,7 @@ static __noinline void rx_dc_update(uint16_t pipe, const cfixed16_t *samples, in
 
 // @param buffer ADC buffer, not QEC corrected yet
 static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, uint32_t buffer_time) {
+    pipe = RX_PIPE_INDEX(pipe);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     cfixed16_t *const dest = ddr_next_enq_buffer(ddr);
@@ -528,6 +550,7 @@ static void rx_work_to_ddr(uint16_t pipe, uint16_t channel, cfixed16_t *buffer, 
 // With the mixer's phase counted from N/2 samples before the capture all the terms add up with the same sign, so one
 // correlator accumulates them: X(f) twice, of samples scaled by 1/2.
 static __noinline void rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
+    pipe = RX_PIPE_INDEX(pipe);
     if (!rx_dft_pending)
         return; // a transfer that was already in flight when the DFT completed
     rx_dft_pending = false;
@@ -549,6 +572,7 @@ static __noinline void rx_work_to_dft(uint16_t pipe, cfixed16_t *buffer) {
 }
 
 static inline void adc_dma_complete(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
 
@@ -579,6 +603,7 @@ static inline bool rx_half_duplex_gap(uint16_t pipe, uint32_t buffer_time) {
 // Stops the ADC for the current Tx window, until rx_gate_open(). Its buffers in flight are dropped.
 // @return true if stopped
 static bool rx_gate_stop(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     if (pipe != 0 || !tx_window_active())
         return false;
     axiq_pipe_reset(&rx_adc[pipe].afe);
@@ -597,6 +622,7 @@ static inline bool rx_gate_stop(uint16_t pipe) {
 // after the gap go into the next one with their own timestamp, flagged as following a gap, and the decimation filters
 // restart.
 static void rx_half_duplex_drop(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     rx_pipeline_t *const rx = &rx_pipe[pipe];
     if (rx->in_gap)
         return;
@@ -608,6 +634,7 @@ static void rx_half_duplex_drop(uint16_t pipe) {
 }
 
 void rx_pipe_process(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     adc_pipeline_t *const adc = &rx_adc[pipe];
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
 
@@ -665,6 +692,7 @@ void rx_pipe_process(uint16_t pipe) {
 // first, then every write in flight is counted complete unless the channel is still running, in which case the last
 // one is not. A write that completes after the clear sets the flag again.
 void rx_ddr_dma_complete(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     TRACE_START_DURATION(t1);
     ddr_pipeline_t *const ddr = &rx_ddr[pipe];
     const uint32_t dma_mask = 1 << ddr->dma_channel;
@@ -689,6 +717,7 @@ void rx_ddr_dma_complete(uint16_t pipe) {
 }
 
 void rx_lane_prime(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     rx_adc_pipe_reset(&rx_adc[pipe]);
     rx_ddr_pipe_reset(pipe);
     memset16(&rx_stats[pipe], 0, sizeof(struct PipeStats));
@@ -729,6 +758,7 @@ void rx_gate_open_at(uint32_t phytime) {
 #endif
 
 void rx_lane_stop(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
 #if RX_TX_GATING
     rx_gated = false;
 #endif
@@ -764,6 +794,7 @@ int rx_dft_start(e_rx_channel channel, int32_t fcw) {
 
 // On first TCD enqueues initial DMA transfers for further self triggering
 void host_submitted_rx_tcd(uint16_t pipe) {
+    pipe = RX_PIPE_INDEX(pipe);
     afe_pipeline_t *const afe = &rx_adc[pipe].afe;
 
     if (!tcd_is_valid(&rx_wip_tcd[pipe]) && !tcd_fifo_isempty(&rx_hdma[pipe].tcd_table))
