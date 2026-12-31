@@ -759,7 +759,9 @@ void dac_dma_complete(uint16_t pipe) {
     dmac_clear_event(dma_mask);
 
     uint16_t completed = afe_buffers_in_flight(afe);
-    if (completed > 1 && dmac_is_enabled(dma_mask))
+    if (!dmac_is_enabled(dma_mask))
+        dmac_clear_event(dma_mask); // a transfer that completed since the clear above is counted here, not once more later
+    else if (completed > 1)
         --completed;
     for (; completed > 0; --completed)
         dac_buffer_complete(pipe);
